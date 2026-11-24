@@ -104,15 +104,24 @@ export function MapSelector({
       center: [anchor.latitude, anchor.longitude],
       zoom: 16,
       zoomControl: true,
-      attributionControl: false
+      attributionControl: true
     });
+    map.attributionControl.setPrefix(false);
 
     mapRef.current = map;
 
-    // Premium high-contrast light minimal map tile layer (CartoDB Positron)
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19
-    }).addTo(map);
+    // Light minimal basemap (Esri World Light Gray Canvas). Keyless; CARTO's
+    // basemaps.cartocdn.com now serves an "API KEY REQUIRED" placeholder tile.
+    // Esri has no Light Gray tiles past z16 ("Map data not yet available"),
+    // so Leaflet upscales z16 tiles for zooms 17-19.
+    L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+      {
+        maxZoom: 19,
+        maxNativeZoom: 16,
+        attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors'
+      }
+    ).addTo(map);
 
     // Initial bbox rectangle representing the active twin boundaries
     const bbox = computeBbox(anchor.latitude, anchor.longitude);
