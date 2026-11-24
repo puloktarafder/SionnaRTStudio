@@ -175,21 +175,45 @@ export interface OverpassData {
   elements?: any[];
 }
 
-// Overpass mirrors, tried in order. Both serve the full planet — a regional
+// Overpass mirrors, tried in order. All serve the full planet — a regional
 // extract (e.g. overpass.osm.ch, Switzerland only) must never go in this list:
 // it answers 200 with an empty `elements` array outside its region, which reads
 // as "no buildings here" rather than as a failure.
+//
+// Status as of 2026-11 (measured with the app's own query):
+// - overpass-api.de / lz4.overpass-api.de: same server pool. Often "at
+//   capacity" — an immediate 502/504 asking clients to retry with exponential
+//   backoff — and ~35-45 s per query when it does answer.
+// - z.overpass-api.de refuses connections; kumi.systems, private.coffee,
+//   maps.mail.ru and openstreetmap.ru time out; overpass.openstreetmap.fr is
+//   restricted to white-listed users (403). None are listed.
 //
 // A mirror that accepts the connection and then goes silent is the failure mode
 // that matters, so every request below is bounded by OSM_FETCH_TIMEOUT_MS.
 export const OSM_OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://z.overpass-api.de/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
 ] as const;
 
-/** Per-mirror ceiling. Overpass runs the query under `[out:json][timeout:25]`,
- *  so a healthy-but-busy server still fits; past this it is not coming back. */
-export const OSM_FETCH_TIMEOUT_MS = 30_000;
+/** Per-request ceiling. overpass-api.de queues requests before running them
+ *  under `[out:json][timeout:25]` and was measured at 33-46 s end-to-end, so the
+ *  old 30 s budget aborted every answer it would have given. */
+export const OSM_FETCH_TIMEOUT_MS = 60_000;
+
+/** "Server busy" statuses that Overpass returns immediately and asks clients to
+ *  retry with exponential backoff. Timeouts are NOT retried: they have already
+ *  spent the full OSM_FETCH_TIMEOUT_MS budget. */
+const OVERPASS_RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+/** Backoff before each extra round over the mirror list (doubling). */
+const OVERPASS_BACKOFF_MS = [3_000, 6_000, 12_000] as const;
+
+class OverpassHttpError extends Error {
+  constructor(readonly status: number, statusText: string) {
+    super(`${status} ${statusText}`.trim());
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 interface OsmClassification {
   category: BuildingFootprint['category'];
@@ -311,31 +335,50 @@ export async function fetchOSMBuildings(
   const query = buildOsmOverpassQuery(bounds);
 
   let lastError = 'no Overpass endpoint responded';
-  for (const [index, endpoint] of OSM_OVERPASS_ENDPOINTS.entries()) {
-    const host = new URL(endpoint).host;
-    onProgress?.(
-      `Querying Overpass (mirror ${index + 1} of ${OSM_OVERPASS_ENDPOINTS.length}: ${host})...`,
-    );
-    try {
-      // Timeout spans the body read too — a mirror can accept the POST and then
-      // never answer, which is what used to wedge the download indefinitely.
-      const data = await withRequestTimeout(OSM_FETCH_TIMEOUT_MS, async (signal) => {
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-          body: new URLSearchParams({ data: query }),
-          signal,
+  const rounds = OVERPASS_BACKOFF_MS.length + 1;
+  for (let round = 0; round < rounds; round++) {
+    // Only another round if some mirror failed fast with "busy" — a server at
+    // capacity rejects instantly, while a timeout already burned its budget.
+    let sawBusy = false;
+    for (const [index, endpoint] of OSM_OVERPASS_ENDPOINTS.entries()) {
+      const host = new URL(endpoint).host;
+      const attempt = round > 0 ? `, retry ${round} of ${rounds - 1}` : '';
+      onProgress?.(
+        `Querying Overpass (mirror ${index + 1} of ${OSM_OVERPASS_ENDPOINTS.length}: ${host}${attempt}). ` +
+        'The public server is heavily loaded; this can take up to a minute...',
+      );
+      try {
+        // Timeout spans the body read too — a mirror can accept the POST and then
+        // never answer, which is what used to wedge the download indefinitely.
+        const data = await withRequestTimeout(OSM_FETCH_TIMEOUT_MS, async (signal) => {
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+            body: new URLSearchParams({ data: query }),
+            signal,
+          });
+          if (!response.ok) throw new OverpassHttpError(response.status, response.statusText);
+          return await response.json() as OverpassData;
         });
-        if (!response.ok) {
-          throw new Error(`${response.status} ${response.statusText}`);
+        return parseOsmElements(data, bounds, anchor);
+      } catch (error) {
+        lastError = `${host}: ${error instanceof Error ? error.message : String(error)}`;
+        // An error page without a CORS header (e.g. from the proxy in front of
+        // Overpass) reaches us as a bare TypeError ("Failed to fetch") rather
+        // than a status. Treat that, like an explicit busy status, as retryable.
+        if (
+          (error instanceof OverpassHttpError && OVERPASS_RETRYABLE_STATUS.has(error.status)) ||
+          error instanceof TypeError
+        ) {
+          sawBusy = true;
         }
-        return await response.json() as OverpassData;
-      });
-      return parseOsmElements(data, bounds, anchor);
-    } catch (error) {
-      lastError = `${host}: ${error instanceof Error ? error.message : String(error)}`;
-      onProgress?.(`Mirror ${host} failed (${lastError}); trying the next one...`);
+        onProgress?.(`Mirror ${host} failed (${lastError}).`);
+      }
     }
+    if (!sawBusy || round === rounds - 1) break;
+    const waitMs = OVERPASS_BACKOFF_MS[round];
+    onProgress?.(`Overpass is busy (${lastError}); retrying in ${waitMs / 1000} s...`);
+    await sleep(waitMs);
   }
   throw new Error(`Failed to fetch OSM data from configured Overpass mirrors (${lastError})`);
 }
