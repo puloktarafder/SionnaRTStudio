@@ -288,6 +288,8 @@ interface OsmClassification {
   material: string;
   levels?: number;
   name?: string;
+  heightSource?: BuildingFootprint['heightSource'];
+  materialSource?: BuildingFootprint['materialSource'];
 }
 
 // Classify a tagged OSM element into a scene feature (or null if not rendered).
@@ -302,12 +304,18 @@ function classifyOsmTags(tags: Record<string, string>, elemId: string | number):
     const levels = Number.isFinite(levelsRaw) && levelsRaw > 0 ? levelsRaw : undefined;
     if (height === undefined && levels !== undefined) height = levels * 3.5;
     const attrs = getBuildingAttributes(tags.building, String(elemId));
+    const taggedMaterial = normalizeOsmMaterial(tags.material || tags['building:material']);
     return {
       category: 'building',
       type: tags.building,
       height: height ?? attrs.height,
-      material: normalizeOsmMaterial(tags.material || tags['building:material']) || attrs.material,
+      material: taggedMaterial || attrs.material,
       levels,
+      // Provenance: most OSM buildings carry neither height nor levels, so
+      // their height (and usually material) is a per-type estimate. Record it
+      // so analyses and exports can tell measured inputs from assumptions.
+      heightSource: Number.isFinite(tagged) && tagged > 0 ? 'osm_height' : levels !== undefined ? 'osm_levels' : 'type_estimate',
+      materialSource: taggedMaterial ? 'osm_tag' : 'type_estimate',
     };
   }
   if (tags.highway) {
@@ -675,6 +683,52 @@ export async function fetchOSMBuildings(
  * renderer and backend. This is intentionally pure so benchmark/reproduction
  * scripts import production logic instead of maintaining a drifting clone.
  */
+/**
+ * Sensitivity analysis for assumed building heights.
+ *
+ * Only heights estimated from the building type (heightSource ===
+ * 'type_estimate') are scaled; OSM height tags and level counts are left as
+ * mapped. Scaling always starts from the unscaled estimate, so applying 1.2
+ * and then 1.0 restores the original scene exactly.
+ */
+export const ESTIMATED_HEIGHT_MIN_M = 1.0;
+
+export function applyEstimatedHeightScale(buildings: BuildingFootprint[], scale: number): BuildingFootprint[] {
+  if (!Number.isFinite(scale) || scale <= 0) throw new Error('Estimated-height scale must be a positive number');
+  let changed = false;
+  const next = buildings.map((b) => {
+    if (b.category !== 'building' || b.heightSource !== 'type_estimate') return b;
+    const base = b.estimatedBaseHeight ?? b.height;
+    // Scale 1 restores the exact original estimate (no rounding).
+    const height = scale === 1 ? base : Math.max(ESTIMATED_HEIGHT_MIN_M, Math.round(base * scale * 100) / 100);
+    if (height === b.height && b.estimatedBaseHeight === base) return b;
+    changed = true;
+    return { ...b, estimatedBaseHeight: base, height };
+  });
+  return changed ? next : buildings;
+}
+
+export interface BuildingProvenanceSummary {
+  buildingCount: number;
+  heightSource: { osm_height: number; osm_levels: number; type_estimate: number; unknown: number };
+  materialSource: { osm_tag: number; type_estimate: number; unknown: number };
+}
+
+export function summarizeBuildingProvenance(buildings: BuildingFootprint[]): BuildingProvenanceSummary {
+  const out: BuildingProvenanceSummary = {
+    buildingCount: 0,
+    heightSource: { osm_height: 0, osm_levels: 0, type_estimate: 0, unknown: 0 },
+    materialSource: { osm_tag: 0, type_estimate: 0, unknown: 0 },
+  };
+  for (const b of buildings) {
+    if (b.category !== 'building') continue;
+    out.buildingCount += 1;
+    out.heightSource[b.heightSource ?? 'unknown'] += 1;
+    out.materialSource[b.materialSource ?? 'unknown'] += 1;
+  }
+  return out;
+}
+
 export function parseOsmElements(
   data: OverpassData,
   bounds: OsmBounds,
@@ -726,6 +780,11 @@ export function parseOsmElements(
       category: cls.category,
       type: cls.type,
       material: cls.material,
+      ...(cls.category === 'building' ? {
+        heightSource: cls.heightSource,
+        materialSource: cls.materialSource,
+        ...(cls.heightSource === 'type_estimate' ? { estimatedBaseHeight: cls.height } : {}),
+      } : {}),
     });
   };
 
@@ -871,6 +930,9 @@ export function exportGeoJSON(buildings: BuildingFootprint[], anchor: GeoAnchor)
         type: b.type,
         material: b.material,
         levels: b.levels,
+        heightSource: b.heightSource ?? null,
+        materialSource: b.materialSource ?? null,
+        estimatedBaseHeight: b.estimatedBaseHeight ?? null,
       },
       geometry: {
         type: b.category === 'infrastructure' ? 'LineString' : 'Polygon',
@@ -886,6 +948,7 @@ export function exportGeoJSON(buildings: BuildingFootprint[], anchor: GeoAnchor)
       anchor_longitude: anchor.longitude,
       exported_at: new Date().toISOString(),
       generator: 'SionnaRTStudio Digital-Twin Suite',
+      building_provenance: summarizeBuildingProvenance(buildings),
     },
     features,
   };

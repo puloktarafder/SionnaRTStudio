@@ -31,7 +31,7 @@ const checks = [
   ['frontend calls the dedicated indoor radio-map endpoint', api.includes('solveIndoorRadioMap(') && api.includes('/radiomap`')],
   ['coverage solve branches between indoor adapter and original outdoor API', app.includes('solveIndoorRadioMap(') && app.includes('solveRadioMap(') && app.includes('indoorCoverageTxs')],
   ['indoor map never adds WGS84 georeference', app.includes('geoReference: null')],
-  ['indoor controls use fine room-scale height and cell-size ranges', panel.includes('indoorMaxHeight') && panel.includes("indoorMode ? 0.1 : 3")],
+  ['indoor controls use fine room-scale height and cell-size ranges', panel.includes('indoorMaxHeight') && panel.includes("min={indoorMode ? 0.1 : 1}") && panel.includes("max={indoorMode ? 10 : 1000}")],
   ['indoor exports use scene-local coordinate headings', panel.includes('x_scene_local_m') && panel.includes('canonical indoor scene-local metres')],
   ['indoor radio-map TX metadata uses scene-local rather than ENU coordinate naming', solver.includes('positionSceneLocalM') && solver.includes('positionM') && solver.includes('canonical_scene_local')],
   ['indoor coverage action is disabled with a clear prompt until a scene-bound TX is placed', panel.includes('indoorMode && txCount === 0') && panel.includes('Place an indoor TX first') && panel.includes('No indoor TX')],

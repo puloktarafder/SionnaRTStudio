@@ -24,7 +24,7 @@ assert.match(app, /if \(indoorScene && \(!updatedRx\.sceneSessionId \|\| updated
 assert.match(types, /export interface IndoorDevicePlacement[\s\S]*?scenePosition\?: SceneLocalVector3[\s\S]*?sceneOrientation\?: SceneLocalQuaternion/, 'Indoor device pose must be explicitly typed separately from ENU');
 assert.match(solverControls, /indoorMode\?: boolean/, 'Shared RF controls must know the active scene mode');
 assert.match(solverControls, /!indoorMode \?/ , 'Outdoor tower/AGL height controls must not be presented as indoor placement controls');
-assert.match(trajectoryPanel, /Indoor trajectory support — Phase 8/, 'Trajectory panel must remain visible with an explicit indoor Phase 8 status');
+assert.match(trajectoryPanel, /indoorMode && \([\s\S]*?Indoor path coordinates use the active room's canonical scene-local frame[\s\S]*?same mobility solver, playback, per-TX metrics and A3 analysis are used as outdoors\./, 'Trajectory panel must explain its active indoor coordinate frame and shared mobility workflow');
 assert.match(trajectoryPanel, /Indoor transmitter inventory/, 'Trajectory panel must retain indoor TX inventory management');
 assert.match(app, /indoorMode=\{Boolean\(indoorScene\)\}/g, 'Indoor mode must be routed into shared device/RF panels');
 

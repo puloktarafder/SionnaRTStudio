@@ -15,6 +15,7 @@ import {
 import { safeCreateExperiment, sha256Json, summarizeUnknownExperimentResult } from '../lib/experimentLogging';
 import { GeoAnchor, RadioMapGrid, Receiver } from '../types';
 import { enuToLatLon } from '../utils';
+import { createNpz, downloadBlob, downloadCsv, downloadJson } from '../utils/researchExport';
 
 interface ChannelAnalysisPanelProps {
   radioMap: RadioMapGrid;
@@ -24,6 +25,7 @@ interface ChannelAnalysisPanelProps {
   selectionMode: 'strict_topk' | 'spatially_distributed';
   indoorMode?: boolean;
   onFocusCell: (cellIndex: number) => void;
+  onResultChange?: (result: RadioMapChannelAnalysisResponse | null) => void;
 }
 
 type SampleCriterion = 'weak_sinr' | 'weak_rss' | 'strong_interference';
@@ -48,7 +50,7 @@ function cfrPolyline(values: (number | null)[], width = 320, height = 92): strin
   }).join(' ');
 }
 
-export function ChannelAnalysisPanel({ radioMap, rx, anchor, candidateScope, selectionMode, indoorMode = false, onFocusCell }: ChannelAnalysisPanelProps) {
+export function ChannelAnalysisPanel({ radioMap, rx, anchor, candidateScope, selectionMode, indoorMode = false, onFocusCell, onResultChange }: ChannelAnalysisPanelProps) {
   const [criterion, setCriterion] = useState<SampleCriterion>('weak_sinr');
   const [sectorIndex, setSectorIndex] = useState(0);
   const [txMode, setTxMode] = useState<TxMode>('serving_and_interferer');
@@ -59,6 +61,7 @@ export function ChannelAnalysisPanel({ radioMap, rx, anchor, candidateScope, sel
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<RadioMapChannelAnalysisResponse | null>(null);
+  useEffect(() => { onResultChange?.(result); }, [result, onResultChange]);
   const [numSubcarriers, setNumSubcarriers] = useState(64);
   const [copyFeedback, setCopyFeedback] = useState('');
 
@@ -207,6 +210,34 @@ export function ChannelAnalysisPanel({ radioMap, rx, anchor, candidateScope, sel
     window.open(googleMapsUrl(x, y, z), '_blank', 'noopener,noreferrer');
   };
 
+  const exportChannelJson = () => {
+    if (!result) return;
+    downloadJson({ schema: 'sionna-rt-studio.channel-analysis.v1', exportedAt: new Date().toISOString(), units: { position: 'm', delay: 'ns', power: 'dBm', frequencyOffset: 'Hz', doppler: 'Hz', angles: 'degrees' }, result }, `channel_analysis_${result.mapId}.json`);
+  };
+  const exportChannelPathsCsv = () => {
+    if (!result) return;
+    const rows = result.locations.flatMap((location) => location.links.flatMap((link) => link.paths.map((path) => ({
+      cellIndex: location.cellIndex, txIndex: link.txIndex, txId: link.txId, txName: link.txName, role: link.role,
+      pathId: path.id, pathType: path.type, interactionOrder: path.order, distanceM: path.distance,
+      pathLossDb: path.pathLossDb, receivedPowerDbm: path.receivedPowerDbm, delayNs: path.delayNs,
+      aoaAzimuthDeg: path.aoaAzimuthDeg ?? null, aoaElevationDeg: path.aoaElevationDeg ?? null,
+      aodAzimuthDeg: path.aodAzimuthDeg ?? null, aodElevationDeg: path.aodElevationDeg ?? null,
+      interactionKinds: path.interactionKinds ?? [], materialsReached: path.materialsReached ?? [],
+    }))));
+    downloadCsv(rows, `channel_analysis_${result.mapId}_paths.csv`);
+  };
+  const exportChannelNpz = () => {
+    if (!result) return;
+    const links = result.locations.flatMap((location) => location.links.map((link) => ({ location, link })));
+    const cfr = links.flatMap(({ link }) => link.cfr.magnitudeDb);
+    const freq = links.flatMap(({ link }) => link.cfr.frequencyOffsetHz);
+    const phase = links.flatMap(({ link }) => link.cfr.phaseDeg ?? Array(link.cfr.frequencyOffsetHz.length).fill(Number.NaN));
+    const taps = links.flatMap(({ link }) => link.cirTaps);
+    const paths = links.flatMap(({ link }) => link.paths);
+    const meta = { schema: 'sionna-rt-studio.channel-analysis-npz.v1', mapId: result.mapId, coordinateFrame: result.coordinateFrame, frequencyGhz: result.frequencyGhz, numSubcarriers: result.numSubcarriers, units: { frequencyOffset: 'Hz', cfrMagnitude: 'dB', phase: 'degrees', delay: 'ns', receivedPower: 'dBm' }, linkIndex: links.map(({ location, link }) => ({ cellIndex: location.cellIndex, txIndex: link.txIndex, txId: link.txId, txName: link.txName, cfrLength: link.cfr.frequencyOffsetHz.length, phaseAvailable: link.cfr.phaseAvailable })) };
+    downloadBlob(createNpz({ cfr_frequency_offset_hz: { values: freq, shape: [freq.length] }, cfr_magnitude_db: { values: cfr.map((v) => v ?? Number.NaN), shape: [cfr.length] }, cfr_phase_deg: { values: phase.map((v) => v ?? Number.NaN), shape: [phase.length] }, cir_delay_ns: { values: taps.map((v) => v.delayNs), shape: [taps.length] }, cir_received_power_dbm: { values: taps.map((v) => v.receivedPowerDbm ?? Number.NaN), shape: [taps.length] }, path_delay_ns: { values: paths.map((v) => v.delayNs), shape: [paths.length] }, path_received_power_dbm: { values: paths.map((v) => v.receivedPowerDbm), shape: [paths.length] }, path_loss_db: { values: paths.map((v) => v.pathLossDb), shape: [paths.length] }, path_aoa_azimuth_deg: { values: paths.map((v) => v.aoaAzimuthDeg ?? Number.NaN), shape: [paths.length] }, path_aoa_elevation_deg: { values: paths.map((v) => v.aoaElevationDeg ?? Number.NaN), shape: [paths.length] }, path_aod_azimuth_deg: { values: paths.map((v) => v.aodAzimuthDeg ?? Number.NaN), shape: [paths.length] }, path_aod_elevation_deg: { values: paths.map((v) => v.aodElevationDeg ?? Number.NaN), shape: [paths.length] }, cir_phase_deg: { values: taps.map((v) => v.phaseDeg ?? Number.NaN), shape: [taps.length] }, cir_path_index: { values: taps.map((v) => v.pathIndex), shape: [taps.length], dtype: '<i4' } }, meta), `channel_analysis_${result.mapId}.npz`);
+  };
+
   return (
     <section className="flex flex-col gap-3 rounded border border-[#cfc8b9] bg-[#f5f3ec] p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -320,6 +351,11 @@ export function ChannelAnalysisPanel({ radioMap, rx, anchor, candidateScope, sel
 
       {result && (
         <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap gap-2 rounded border border-[#d8d4c8] bg-[#f5f3ec] p-2">
+            <button type="button" onClick={exportChannelJson} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-bold text-slate-700">Full channel JSON</button>
+            <button type="button" onClick={exportChannelPathsCsv} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-bold text-slate-700">Propagation paths CSV</button>
+            <button type="button" onClick={exportChannelNpz} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-bold text-slate-700">CIR/CFR &amp; paths NPZ</button>
+          </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <div className="rounded border border-[#e0dbcf] bg-white p-2"><div className="text-[9px] text-slate-500">PathSolver dispatches</div><div className="font-mono text-[15px] font-bold">{result.execution.pathSolverDispatches}</div></div>
             <div className="rounded border border-[#e0dbcf] bg-white p-2"><div className="text-[9px] text-slate-500">Traced Tx–Rx pairs</div><div className="font-mono text-[15px] font-bold">{result.execution.tracedTxRxPairs}</div></div>

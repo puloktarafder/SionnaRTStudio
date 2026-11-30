@@ -199,18 +199,18 @@ export function SolverControls({
 
         {/* Sionna RT max interaction depth (reflections / diffractions per ray) */}
         <div className="flex flex-col gap-1">
-          <label className="text-[12px] text-slate-600 font-bold">
-            Max Depth (Ray Bounces): {maxDepth}
+          <label htmlFor="slider-max-depth" className="text-[12px] text-slate-600 font-bold">
+            Max Depth (Ray Bounces)
           </label>
-          <input
-            type="range"
+          <NumberField
             id="slider-max-depth"
-            min="0"
-            max="8"
-            step="1"
-            className="accent-[#cc785c] cursor-ew-resize"
             value={maxDepth}
-            onChange={(e) => setMaxDepth(parseInt(e.target.value, 10))}
+            onChange={setMaxDepth}
+            integer
+            min={0}
+            max={10}
+            step={1}
+            className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
           />
           <span className="text-[12px] text-slate-700 font-mono font-medium">
             0 = LOS only · higher = more reflections (slower)
@@ -253,6 +253,26 @@ export function SolverControls({
               </label>
             )}
           </div>
+          {/* Field-validation preset: the mechanisms that dominate urban sub-6 GHz
+              NLOS reception (diffraction over/around buildings, diffuse
+              scattering) are off by default for speed; validation runs against
+              measurements normally enable them. */}
+          <button
+            type="button"
+            id="btn-validation-preset"
+            onClick={() => {
+              setSolverOptions({ ...solverOptions, los: true, specularReflection: true, diffuseReflection: true, diffraction: true });
+              if (maxDepth < 3) setMaxDepth(3);
+            }}
+            className="mt-1 self-start rounded border border-[#e3e0d6] bg-white px-2.5 py-1 text-[12px] font-bold text-slate-700 hover:border-[#cc785c] cursor-pointer"
+            title="LOS + specular + diffuse reflection + diffraction, max depth ≥ 3"
+          >
+            Apply validation preset
+          </button>
+          <span className="text-[11px] text-slate-600 leading-snug">
+            Validation preset: LOS, specular and diffuse reflection, diffraction, depth ≥ 3 (slower). Also set the carrier to the measured band
+            {' '}(now <strong className="font-mono">{freqGhz} GHz</strong>{freqGhz === 28 ? ' — the default; check it' : ''}).
+          </span>
         </div>
 
         {/* PathSolver sampling controls. Specular candidates use shooting and
@@ -364,16 +384,15 @@ export function SolverControls({
         {/* Sliders for Tx Power, Heights, Antenna Beam steering */}
         <div className="grid grid-cols-2 gap-3">
           <div className="flex flex-col gap-1">
-            <span className="text-[12px] text-slate-600 font-bold">TX Power: {txPower} dBm</span>
-            <input
-              type="range"
+            <label htmlFor="slider-tx-power" className="text-[12px] text-slate-600 font-bold">TX Power (dBm)</label>
+            <NumberField
               id="slider-tx-power"
-              min="10"
-              max="45"
-              step="1"
-              className="accent-[#cc785c] cursor-ew-resize"
               value={txPower}
-              onChange={(e) => setTxPower(parseInt(e.target.value, 10))}
+              onChange={setTxPower}
+              min={-30}
+              max={80}
+              step={0.5}
+              className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
             />
           </div>
 
@@ -435,59 +454,55 @@ export function SolverControls({
           </div>
 
           <div className="flex flex-col gap-1">
-            <span className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Local beam azimuth' : 'Beam azimuth'}: {beamsteeringAz}°</span>
-            <input
-              type="range"
+            <label htmlFor="slider-beam-az" className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Local beam azimuth' : 'Beam azimuth'} (°)</label>
+            <NumberField
               id="slider-beam-az"
+              value={indoorMode && beamsteeringAz > 180 ? beamsteeringAz - 360 : beamsteeringAz}
+              onChange={setBeamsteeringAz}
               min={indoorMode ? -180 : 0}
               max={indoorMode ? 180 : 360}
-              step={indoorMode ? 1 : 5}
-              className="accent-[#cc785c] cursor-ew-resize"
-              value={indoorMode && beamsteeringAz > 180 ? beamsteeringAz - 360 : beamsteeringAz}
-              onChange={(e) => setBeamsteeringAz(parseInt(e.target.value, 10))}
+              step={1}
+              className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
             />
           </div>
           <div className="flex flex-col gap-1">
-            <span className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Local beam elevation' : 'Beam elevation'}: {beamsteeringEl}°</span>
-            <input
-              type="range"
+            <label htmlFor="slider-beam-el" className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Local beam elevation' : 'Beam elevation'} (°)</label>
+            <NumberField
               id="slider-beam-el"
-              min="-90"
-              max="90"
-              step="1"
-              className="accent-[#cc785c] cursor-ew-resize"
               value={beamsteeringEl}
-              onChange={(e) => setBeamsteeringEl(parseInt(e.target.value, 10))}
+              onChange={setBeamsteeringEl}
+              min={-90}
+              max={90}
+              step={1}
+              className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
             />
           </div>
 
           {!indoorMode ? (
             <>
               <div className="flex flex-col gap-1">
-                <span className="text-[12px] text-slate-600 font-bold">TX Tower Height: {txHeight}m</span>
-                <input
-                  type="range"
+                <label htmlFor="slider-tx-height" className="text-[12px] text-slate-600 font-bold">TX Tower Height (m)</label>
+                <NumberField
                   id="slider-tx-height"
-                  min="1"
-                  max="40"
-                  step="0.5"
-                  className="accent-[#cc785c] cursor-ew-resize"
                   value={txHeight}
-                  onChange={(e) => setTxHeight(parseFloat(e.target.value))}
+                  onChange={setTxHeight}
+                  min={0.5}
+                  max={500}
+                  step={0.5}
+                  className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
                 />
               </div>
 
               <div className="flex flex-col gap-1">
-                <span className="text-[12px] text-slate-600 font-bold">RX Device Height: {rxHeight}m</span>
-                <input
-                  type="range"
+                <label htmlFor="slider-rx-height" className="text-[12px] text-slate-600 font-bold">RX Device Height (m)</label>
+                <NumberField
                   id="slider-rx-height"
-                  min="1"
-                  max="10"
-                  step="0.5"
-                  className="accent-[#cc785c] cursor-ew-resize"
                   value={rxHeight}
-                  onChange={(e) => setRxHeight(parseFloat(e.target.value))}
+                  onChange={setRxHeight}
+                  min={0.1}
+                  max={500}
+                  step={0.1}
+                  className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
                 />
               </div>
             </>

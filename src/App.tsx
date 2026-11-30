@@ -8,7 +8,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { BookOpen } from 'lucide-react';
-import { GeoAnchor, Transmitter, Receiver, BuildingFootprint, PropagationPath, RadioMapGrid, ChannelMetrics, MatrixCell, SolverOptions, DEFAULT_SOLVER_OPTIONS, MaterialConfig, CoverageMetric, MobilityCombineMode, defaultMaterialConfig, MeasurementOverlayPoint, TrajectoryPoint } from './types';
+import { GeoAnchor, Transmitter, Receiver, BuildingFootprint, PropagationPath, RadioMapGrid, ChannelMetrics, MatrixCell, SolverOptions, DEFAULT_SOLVER_OPTIONS, MaterialConfig, CoverageMetric, MobilityCombineMode, defaultMaterialConfig, MeasurementOverlayPoint, TrajectoryPoint, SectorAnalysisResponse, DominantInterferenceMatrix } from './types';
 import { ColormapName } from './lib/colormaps';
 import { ThreeStudio } from './components/ThreeStudio';
 import { TopNav } from './components/TopNav';
@@ -17,6 +17,7 @@ import { SolverControls } from './components/SolverControls';
 import { LinkPanel } from './components/LinkPanel';
 import { CoveragePanel } from './components/CoveragePanel';
 import { TrajectoryPanel } from './components/TrajectoryPanel';
+import { FreezeWhenHidden } from './components/FreezeWhenHidden';
 import { GeographyPanel } from './components/GeographyPanel';
 import { AnalysisPanel } from './components/AnalysisPanel';
 import { ExportPanel } from './components/ExportPanel';
@@ -28,9 +29,12 @@ import {
   latLonToENU,
   enuToLatLon,
   fetchOSMBuildings,
+  parseOsmElements,
+  applyEstimatedHeightScale,
+  summarizeBuildingProvenance,
 } from './utils';
 import { createSolveContextKey, enuPositionChanged } from './lib/solveContext';
-import { solveLink, solveIndoorPath, solveIndoorPathMatrix, isIndoorPathSolveResponse, solveRadioMap, solveIndoorRadioMap, solveMobility, solveIndoorMobility, checkBackend, MobilityExecution, MobilityStep, HandoverAnalysis, HandoverConfig, ExperimentRun, createExperimentRecord, getPhyBerStatus, getMeasurementRayTraceJob, SceneImportPreview } from './api';
+import { solveLink, solveIndoorPath, solveIndoorPathMatrix, isIndoorPathSolveResponse, solveRadioMap, solveIndoorRadioMap, solveMobility, solveIndoorMobility, checkBackend, MobilityExecution, MobilityStep, HandoverAnalysis, HandoverConfig, ExperimentRun, createExperimentRecord, getPhyBerStatus, getMeasurementRayTraceJob, SceneImportPreview, PhyBerResult, RadioMapChannelAnalysisResponse, importOsmFile } from './api';
 import { safeCreateExperiment, safeUpdateExperiment, sha256Json, summarizeUnknownExperimentResult, summarizeMeasurementRayTrace } from './lib/experimentLogging';
 import {
   clearAutosavedProject,
@@ -231,6 +235,16 @@ export default function App() {
   const [buildings, setBuildings] = useState<BuildingFootprint[]>(
     () => AUTOSAVED_PROJECT?.scene.buildings ?? PRELOADED_BUILDINGS,
   );
+  // Height-sensitivity factor for buildings whose height is a per-type
+  // estimate (no OSM height/levels). 1 = original estimates.
+  const [estimatedHeightScale, setEstimatedHeightScaleState] = useState(
+    () => AUTOSAVED_PROJECT?.scene.estimatedHeightScale ?? 1,
+  );
+  const handleEstimatedHeightScale = (scale: number) => {
+    setEstimatedHeightScaleState(scale);
+    setBuildings((current) => applyEstimatedHeightScale(current, scale));
+  };
+  const buildingProvenance = React.useMemo(() => summarizeBuildingProvenance(buildings), [buildings]);
   const [freqGhz, setFreqGhz] = useState(
     () => AUTOSAVED_PROJECT?.solver.carrierFrequencyGhz ?? 28.0,
   ); // Default to mmWave
@@ -351,6 +365,9 @@ export default function App() {
   );
   const [coverageSamplesPerTx, setCoverageSamplesPerTx] = useState(
     () => AUTOSAVED_PROJECT?.coverage.samplesPerTx ?? 1_000_000,
+  );
+  const [coverageExcludeInteriors, setCoverageExcludeInteriors] = useState(
+    () => AUTOSAVED_PROJECT?.coverage.excludeBuildingInteriors ?? false,
   );
   // Indoor radio maps use scene-local room bounds, so they need finer defaults
   // than the outdoor kilometre-scale coverage grid. Keep these independent so
@@ -550,7 +567,7 @@ export default function App() {
       : { tx, rx, buildings, freqGhz, maxDepth, options: solverOptions, materials: materialList };
     const configuration = indoorScene
       ? { tx, rx, freqGhz, maxDepth, solverOptions, scene: { sessionId: indoorScene.sessionId, archiveName: indoorScene.archiveName, coordinateFrame: indoorScene.canonicalFrame } }
-      : { tx, rx, freqGhz, maxDepth, solverOptions, materials: materialList, scene: { anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint } };
+      : { tx, rx, freqGhz, maxDepth, solverOptions, materials: materialList, scene: { anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint, buildingProvenance, estimatedHeightScale } };
     const replayEndpoint = indoorScene ? `/api/scene/import/${encodeURIComponent(indoorScene.sessionId)}/path-solve` : '/api/solve';
     let status: 'done' | 'error' = 'done';
     let resultSummary: Record<string, unknown> = {};
@@ -723,7 +740,7 @@ export default function App() {
       const pairSummaries = Object.values(next).map((cell) => ({ txId: cell.txId, rxId: cell.rxId, pathCount: cell.paths.length, metrics: cell.metrics }));
       const configuration = indoorScene
         ? { txs: indoorPlacedTxs, rxs: indoorPlacedRxs, freqGhz, maxDepth, solverOptions, scene: { sessionId: indoorScene.sessionId, archiveName: indoorScene.archiveName, coordinateFrame: indoorScene.canonicalFrame } }
-        : { txs, rxs, freqGhz, maxDepth, solverOptions, materials: materialList, scene: { anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint } };
+        : { txs, rxs, freqGhz, maxDepth, solverOptions, materials: materialList, scene: { anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint, buildingProvenance, estimatedHeightScale } };
       const replay = indoorScene
         ? {
             endpoint: `/api/scene/import/${encodeURIComponent(indoorScene.sessionId)}/path-solve-matrix`,
@@ -916,12 +933,56 @@ export default function App() {
         return;
       }
 
-      setBuildings(loadedBuildings);
+      setBuildings(applyEstimatedHeightScale(loadedBuildings, estimatedHeightScale));
       setDownloadProgress(`Twin mapped successfully! Mapped ${loadedBuildings.length} active structures.`);
     } catch (e: any) {
       setDownloadProgress(`Fetch failed: ${e.message || 'Check connections'}`);
     } finally {
       // Do not leave Fetch/Reset disabled if a request fails or returns early.
+      setGisLoading(false);
+    }
+  };
+
+  // Offline alternative to the Overpass fetch: a downloaded .osm.pbf / .osm /
+  // Overpass .json file is clipped to the current selection on the backend
+  // and parsed by the same parseOsmElements as a live fetch.
+  const handleImportOsmFile = async (file: File, bounds: L.LatLngBounds) => {
+    setGisLoading(true);
+    const sizeMb = (file.size / 1024 ** 2).toFixed(1);
+    setDownloadProgress(`Uploading ${file.name} (${sizeMb} MB)...`);
+    try {
+      const osmBounds = {
+        south: bounds.getSouth(),
+        west: bounds.getWest(),
+        north: bounds.getNorth(),
+        east: bounds.getEast(),
+      };
+      const response = await importOsmFile(file, osmBounds, (phase, fraction) => {
+        if (phase === 'upload') {
+          setDownloadProgress(`Uploading ${file.name}: ${fraction == null ? '...' : `${Math.round(fraction * 100)}% of ${sizeMb} MB`}`);
+        } else if (phase === 'processing') {
+          setDownloadProgress(`Extracting buildings, roads and land use inside the selection from ${file.name}...`);
+        } else {
+          setDownloadProgress(`Receiving extracted OSM features${fraction == null ? '...' : `: ${Math.round(fraction * 100)}%`}`);
+        }
+      });
+      const { stats } = response;
+      setDownloadProgress(`Parsing ${stats.elements.toLocaleString()} OSM elements (${stats.buildingWays.toLocaleString()} buildings, ${stats.buildingRelations.toLocaleString()} multipolygons)...`);
+      const loadedBuildings = parseOsmElements(response, osmBounds, anchor);
+
+      if (loadedBuildings.length === 0) {
+        const extent = stats.dataExtent;
+        setDownloadProgress(extent
+          ? `No features inside the selection. ${file.name} covers lat ${extent[0].toFixed(4)}…${extent[2].toFixed(4)}, lon ${extent[1].toFixed(4)}…${extent[3].toFixed(4)}: move the map selection there.`
+          : `${file.name} contains no buildings, roads or land-use features.`);
+        return;
+      }
+
+      setBuildings(applyEstimatedHeightScale(loadedBuildings, estimatedHeightScale));
+      setDownloadProgress(`Twin mapped from ${file.name}: ${loadedBuildings.length.toLocaleString()} structures (backend extract ${stats.seconds.toFixed(1)} s).`);
+    } catch (e: any) {
+      setDownloadProgress(`OSM file import failed: ${e.message || 'unknown error'}`);
+    } finally {
       setGisLoading(false);
     }
   };
@@ -948,11 +1009,15 @@ export default function App() {
     () => AUTOSAVED_PROJECT?.mobility.intervalMs ?? 100,
   );
   const [mobilityHandover, setMobilityHandover] = useState<HandoverAnalysis | null>(null);
+  const [latestPhyExport, setLatestPhyExport] = useState<PhyBerResult | null>(null);
+  const [latestChannelExport, setLatestChannelExport] = useState<RadioMapChannelAnalysisResponse | null>(null);
+  const [latestSectorExport, setLatestSectorExport] = useState<SectorAnalysisResponse | null>(null);
+  const [latestInterferenceExport, setLatestInterferenceExport] = useState<DominantInterferenceMatrix | null>(null);
   const [autosaveStatus, setAutosaveStatus] = useState<'saving' | 'saved' | 'error'>('saving');
   const resettingRef = useRef(false);
 
   const projectState = React.useMemo<StudioProjectState>(() => ({
-    scene: { anchor, buildings },
+    scene: { anchor, buildings, estimatedHeightScale },
     devices: {
       transmitters: txs,
       receivers: rxs,
@@ -973,6 +1038,7 @@ export default function App() {
       gridStepM: coverageRes,
       samplesPerTx: coverageSamplesPerTx,
       seed: radioMapSeed,
+      excludeBuildingInteriors: coverageExcludeInteriors,
     },
     mobility: {
       trajectoryPoints,
@@ -992,29 +1058,32 @@ export default function App() {
       radioMapVmax: rmVmax,
     },
   }), [
-    anchor, buildings, txs, rxs, activeTxId, activeRxId, freqGhz, maxDepth,
+    anchor, buildings, estimatedHeightScale, txs, rxs, activeTxId, activeRxId, freqGhz, maxDepth,
     solverOptions, materialConfigs, coverageMetric, coverageBandwidthMhz,
     coverageNoiseFigureDb, coverageHeight, coverageRes, coverageSamplesPerTx,
-    radioMapSeed, trajectoryPoints, mobilityCombineMode, handoverConfig,
+    radioMapSeed, coverageExcludeInteriors, trajectoryPoints, mobilityCombineMode, handoverConfig,
     mobilitySpeedKmh, mobilityIntervalMs, activeNavTab, activeMode, showOutlines,
     showRaysOnHeatmap, rmColormap, rmAutoRange, rmVmin, rmVmax,
   ]);
 
   // Persist only editable inputs and display choices. Solver outputs are
   // intentionally omitted because they become stale whenever an input changes.
+  // Saves are asynchronous (IndexedDB); only the newest one may set the status.
+  const autosaveSeqRef = useRef(0);
   useEffect(() => {
     setAutosaveStatus('saving');
     const timeout = window.setTimeout(() => {
       // A reset clears storage and reloads; a debounced write landing in that
       // window would restore the state the user just discarded.
       if (resettingRef.current) return;
-      try {
-        saveAutosavedProject(projectState);
-        setAutosaveStatus('saved');
-      } catch (error) {
-        console.warn('Could not autosave the SionnaRTStudio project.', error);
-        setAutosaveStatus('error');
-      }
+      const seq = ++autosaveSeqRef.current;
+      saveAutosavedProject(projectState).then(
+        () => { if (seq === autosaveSeqRef.current) setAutosaveStatus('saved'); },
+        (error) => {
+          console.warn('Could not autosave the SionnaRTStudio project.', error);
+          if (seq === autosaveSeqRef.current) setAutosaveStatus('error');
+        },
+      );
     }, 500);
     return () => window.clearTimeout(timeout);
   }, [projectState]);
@@ -1032,8 +1101,10 @@ export default function App() {
     );
     if (!confirmed) return;
     resettingRef.current = true;
-    clearAutosavedProject();
-    window.location.reload();
+    // Reload only after storage is cleared, or the old project would return.
+    void clearAutosavedProject()
+      .catch((error) => console.warn('Could not clear the autosaved project.', error))
+      .finally(() => window.location.reload());
   };
 
 
@@ -1041,6 +1112,7 @@ export default function App() {
     const imported = parseProjectDocument(text).state;
     setAnchor(imported.scene.anchor);
     setBuildings(imported.scene.buildings);
+    setEstimatedHeightScaleState(imported.scene.estimatedHeightScale ?? 1);
     setTxs(imported.devices.transmitters);
     setRxs(imported.devices.receivers);
     setActiveTxId(imported.devices.activeTxId);
@@ -1055,6 +1127,7 @@ export default function App() {
     setCoverageHeight(imported.coverage.heightM);
     setCoverageRes(imported.coverage.gridStepM);
     setCoverageSamplesPerTx(imported.coverage.samplesPerTx);
+    setCoverageExcludeInteriors(imported.coverage.excludeBuildingInteriors ?? false);
     setRadioMapSeed(imported.coverage.seed);
     setTrajectoryPoints(imported.mobility.trajectoryPoints);
     setMobilityCombineMode(imported.mobility.combineMode);
@@ -1219,7 +1292,7 @@ export default function App() {
           mobilityCombineMode, handoverConfig,
           scene: isIndoor
             ? { type: 'indoor', sessionId: indoorScene!.sessionId, archiveName: indoorScene!.archiveName, coordinateFrame: indoorScene!.canonicalFrame, canonicalBounds: indoorScene!.canonicalBounds }
-            : { type: 'outdoor', anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint },
+            : { type: 'outdoor', anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint, buildingProvenance, estimatedHeightScale },
         },
         parameters: { speedKmh, intervalMs, waypointCount, txCount: mobilityTxs.length, combineMode: mobilityCombineMode, handover: handoverConfig, seed: solverOptions.pathSeed },
         results: resultSummary, error: errorText,
@@ -1290,7 +1363,7 @@ export default function App() {
     const solveHeight = isIndoor ? Math.min(height, indoorCoverageHeightMax) : height;
     const startedAtUtc = new Date().toISOString();
     const started = performance.now();
-    const coverageRequest = { metric: coverageMetric, coverageThresholdDb, rssCoverageThresholdDb: -100, sinrCoverageThresholdDb: 0, bandwidthHz: coverageBandwidthMhz * 1e6, noiseFigureDb: coverageNoiseFigureDb, samplesPerTx, seed };
+    const coverageRequest = { metric: coverageMetric, coverageThresholdDb, rssCoverageThresholdDb: -100, sinrCoverageThresholdDb: 0, bandwidthHz: coverageBandwidthMhz * 1e6, noiseFigureDb: coverageNoiseFigureDb, samplesPerTx, seed, excludeBuildingInteriors: !isIndoor && coverageExcludeInteriors };
     const replayBody = isIndoor
       ? { txs: selectedTransmitters, freqGhz, gridSize: resolution, gridHeight: solveHeight, maxDepth, options: solverOptions, ...coverageRequest }
       : { txs: selectedTransmitters, buildings, freqGhz, gridSize: resolution, gridHeight: solveHeight, maxDepth, options: solverOptions, materials: materialList, ...coverageRequest };
@@ -1333,7 +1406,7 @@ export default function App() {
         startedAtUtc, completedAtUtc: new Date().toISOString(), durationMs: performance.now() - started,
         seed, configuration: { txs: selectedTransmitters, freqGhz, maxDepth, solverOptions, materials: isIndoor ? [] : materialList, coverageRequest, scene: isIndoor && indoorScene
           ? { type: 'indoor', sessionId: indoorScene.sessionId, archiveName: indoorScene.archiveName, coordinateFrame: indoorScene.canonicalFrame, canonicalBounds: indoorScene.canonicalBounds }
-          : { type: 'outdoor', anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint } },
+          : { type: 'outdoor', anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint, buildingProvenance, estimatedHeightScale } },
         parameters: { metric: coverageMetric, gridSize: resolution, gridHeight: solveHeight, samplesPerTx, seed, noiseFigureDb: coverageNoiseFigureDb, bandwidthHz: coverageBandwidthMhz * 1e6, maxDepth, frequencyGhz: freqGhz, transmitterCount: selectedTransmitters.length, coordinateFrame: isIndoor ? 'scene-local' : 'ENU' },
         results: resultSummary, error: errorText,
         replay: { endpoint: replayEndpoint, body: replayBody, description: isIndoor ? 'Repeat indoor RadioMapSolver run on the active imported scene' : 'Repeat RadioMapSolver run' },
@@ -1360,8 +1433,8 @@ export default function App() {
 
   const currentExperimentConfiguration = React.useMemo(() => ({
     tx, rx, freqGhz, maxDepth, solverOptions, materials: materialList,
-    scene: { anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint },
-  }), [tx, rx, freqGhz, maxDepth, solverOptions, materialList, anchor, buildings.length, sceneGeometryFingerprint]);
+    scene: { anchor, buildingCount: buildings.length, geometryFingerprint: sceneGeometryFingerprint, buildingProvenance, estimatedHeightScale },
+  }), [tx, rx, freqGhz, maxDepth, solverOptions, materialList, anchor, buildings.length, sceneGeometryFingerprint, buildingProvenance, estimatedHeightScale]);
 
   const handleApplyExperimentConfiguration = (configuration: Record<string, unknown>) => {
     const cfg = configuration as Record<string, any>;
@@ -1498,6 +1571,11 @@ export default function App() {
     }
   };
 
+  // Mobility playback updates App state on every waypoint. Hidden panels do
+  // not show per-step results, so skip re-rendering them until they are shown
+  // again or the user leaves Trajectory mode.
+  const freezeHiddenPanels = activeMode === 'playback';
+
   return (
     <div id="sionna-rt-studio-app-frame" className="min-h-screen lg:h-screen lg:overflow-hidden text-[var(--text-hi)] flex flex-col font-sans">
       <TopNav
@@ -1523,6 +1601,7 @@ export default function App() {
             onTxUpdate={handleTxUpdate}
             onRxUpdate={handleRxUpdate}
             onDownloadOSM={handleDownloadOSM}
+            onImportOsmFile={handleImportOsmFile}
             onResetProject={handleResetProject}
             isLoading={gisLoading}
             downloadProgress={downloadProgress}
@@ -1564,78 +1643,88 @@ export default function App() {
               Link / Radio Coverage / Trajectory. Only the visible panel occupies
               layout space. */}
           <div className={activeMode === 'link' ? 'contents' : 'hidden'}>
-            <LinkPanel
-              txs={txs}
-              rxs={rxs}
-              activeTxId={activeTxId}
-              activeRxId={activeRxId}
-              onSelectTx={handleSelectTx}
-              onSelectRx={handleSelectRx}
-              onAddTx={addTx}
-              onAddRx={addRx}
-              onRemoveTx={removeTx}
-              onRemoveRx={removeRx}
-              matrix={matrix}
-              matrixLoading={matrixLoading}
-              matrixProgress={matrixProgress}
-              onSolveMatrix={handleSolveMatrix}
-              onSelectPair={handleSelectPair}
-              paths={paths}
-              metrics={metrics}
-              solveInfo={solveInfo}
-              onSolve={handleSolve}
-              solving={solving}
-              solveError={solveError}
-              backendOnline={backendOnline}
-              indoorMode={Boolean(indoorScene)}
-            />
+            <FreezeWhenHidden visible={activeMode === 'link'} freeze={freezeHiddenPanels}>
+              <LinkPanel
+                txs={txs}
+                rxs={rxs}
+                activeTxId={activeTxId}
+                activeRxId={activeRxId}
+                onSelectTx={handleSelectTx}
+                onSelectRx={handleSelectRx}
+                onAddTx={addTx}
+                onAddRx={addRx}
+                onRemoveTx={removeTx}
+                onRemoveRx={removeRx}
+                matrix={matrix}
+                matrixLoading={matrixLoading}
+                matrixProgress={matrixProgress}
+                onSolveMatrix={handleSolveMatrix}
+                onSelectPair={handleSelectPair}
+                paths={paths}
+                metrics={metrics}
+                solveInfo={solveInfo}
+                onSolve={handleSolve}
+                solving={solving}
+                solveError={solveError}
+                backendOnline={backendOnline}
+                indoorMode={Boolean(indoorScene)}
+              />
+            </FreezeWhenHidden>
           </div>
 
           <div className={activeMode === 'heatmap' ? 'contents' : 'hidden'}>
-            <CoveragePanel
-              indoorMode={Boolean(indoorScene)}
-              indoorMaxHeight={indoorCoverageHeightMax}
-              txCount={indoorScene ? indoorCoverageTxs.length : (coverageBandFilter !== '__all__' ? coverageTxs.length : txs.length)}
-              rx={rx}
-              bandOptions={indoorScene ? [] : coverageBandOptions}
-              selectedBand={coverageBandFilter}
-              onSelectBand={handleCoverageBandSelect}
-              backendOnline={backendOnline}
-              onRunHeatmap={handleRunHeatmap}
-              heatmapLoading={loadingHeatmap}
-              radioMap={radioMap}
-              anchor={anchor}
-              txs={indoorScene ? indoorCoverageTxs : coverageTxs}
-              onFocusCell={setFocusedRadioMapCellIndex}
-              focusedRadioMapCellIndex={focusedRadioMapCellIndex}
-              coverageMetric={coverageMetric}
-              setCoverageMetric={handleCoverageMetricChange}
-              coverageThresholdDb={coverageThresholdDb}
-              setCoverageThresholdDb={setCoverageThresholdDb}
-              coverageBandwidthMhz={coverageBandwidthMhz}
-              setCoverageBandwidthMhz={setCoverageBandwidthMhz}
-              coverageNoiseFigureDb={coverageNoiseFigureDb}
-              setCoverageNoiseFigureDb={setCoverageNoiseFigureDb}
-              coverageHeight={indoorScene ? Math.min(indoorCoverageHeight, indoorCoverageHeightMax) : coverageHeight}
-              setCoverageHeight={indoorScene ? setIndoorCoverageHeight : setCoverageHeight}
-              coverageRes={indoorScene ? indoorCoverageRes : coverageRes}
-              setCoverageRes={indoorScene ? setIndoorCoverageRes : setCoverageRes}
-              samplesPerTx={indoorScene ? indoorCoverageSamplesPerTx : coverageSamplesPerTx}
-              setSamplesPerTx={indoorScene ? setIndoorCoverageSamplesPerTx : setCoverageSamplesPerTx}
-              radioMapSeed={radioMapSeed}
-              setRadioMapSeed={setRadioMapSeed}
-              showRaysOnHeatmap={showRaysOnHeatmap}
-              setShowRaysOnHeatmap={setShowRaysOnHeatmap}
-              rmColormap={rmColormap}
-              setRmColormap={setRmColormap}
-              rmAutoRange={rmAutoRange}
-              setRmAutoRange={setRmAutoRange}
-              rmVmin={rmVmin}
-              setRmVmin={setRmVmin}
-              rmVmax={rmVmax}
-              setRmVmax={setRmVmax}
-              solveError={solveError}
-            />
+            <FreezeWhenHidden visible={activeMode === 'heatmap'} freeze={freezeHiddenPanels}>
+              <CoveragePanel
+                indoorMode={Boolean(indoorScene)}
+                indoorMaxHeight={indoorCoverageHeightMax}
+              sceneExtentM={sceneEnuBounds ? { width: sceneEnuBounds.xMax - sceneEnuBounds.xMin, height: sceneEnuBounds.yMax - sceneEnuBounds.yMin } : null}
+              excludeBuildingInteriors={coverageExcludeInteriors}
+              setExcludeBuildingInteriors={setCoverageExcludeInteriors}
+                txCount={indoorScene ? indoorCoverageTxs.length : (coverageBandFilter !== '__all__' ? coverageTxs.length : txs.length)}
+                rx={rx}
+                bandOptions={indoorScene ? [] : coverageBandOptions}
+                selectedBand={coverageBandFilter}
+                onSelectBand={handleCoverageBandSelect}
+                backendOnline={backendOnline}
+                onRunHeatmap={handleRunHeatmap}
+                heatmapLoading={loadingHeatmap}
+                radioMap={radioMap}
+                anchor={anchor}
+                txs={indoorScene ? indoorCoverageTxs : coverageTxs}
+                onFocusCell={setFocusedRadioMapCellIndex}
+                focusedRadioMapCellIndex={focusedRadioMapCellIndex}
+                coverageMetric={coverageMetric}
+                setCoverageMetric={handleCoverageMetricChange}
+                coverageThresholdDb={coverageThresholdDb}
+                setCoverageThresholdDb={setCoverageThresholdDb}
+                coverageBandwidthMhz={coverageBandwidthMhz}
+                setCoverageBandwidthMhz={setCoverageBandwidthMhz}
+                coverageNoiseFigureDb={coverageNoiseFigureDb}
+                setCoverageNoiseFigureDb={setCoverageNoiseFigureDb}
+                coverageHeight={indoorScene ? Math.min(indoorCoverageHeight, indoorCoverageHeightMax) : coverageHeight}
+                setCoverageHeight={indoorScene ? setIndoorCoverageHeight : setCoverageHeight}
+                coverageRes={indoorScene ? indoorCoverageRes : coverageRes}
+                setCoverageRes={indoorScene ? setIndoorCoverageRes : setCoverageRes}
+                samplesPerTx={indoorScene ? indoorCoverageSamplesPerTx : coverageSamplesPerTx}
+                setSamplesPerTx={indoorScene ? setIndoorCoverageSamplesPerTx : setCoverageSamplesPerTx}
+                radioMapSeed={radioMapSeed}
+                setRadioMapSeed={setRadioMapSeed}
+                showRaysOnHeatmap={showRaysOnHeatmap}
+                setShowRaysOnHeatmap={setShowRaysOnHeatmap}
+                rmColormap={rmColormap}
+                setRmColormap={setRmColormap}
+                rmAutoRange={rmAutoRange}
+                setRmAutoRange={setRmAutoRange}
+                rmVmin={rmVmin}
+                setRmVmin={setRmVmin}
+                rmVmax={rmVmax}
+                setRmVmax={setRmVmax}
+                solveError={solveError}
+                onSectorReportChange={setLatestSectorExport}
+                onInterferenceMatrixChange={setLatestInterferenceExport}
+                onChannelAnalysisChange={setLatestChannelExport}
+              />
+            </FreezeWhenHidden>
           </div>
 
           <div className={activeMode === 'playback' ? 'contents' : 'hidden'}>
@@ -1733,63 +1822,84 @@ export default function App() {
               "show in 3D" action navigates to the 3D scene, and Analysis must
               keep polling a running PHY job while the user visits another tab. */}
           <div className={activeNavTab === 'geography' ? 'contents' : 'hidden'}>
-            <GeographyPanel
-              buildings={buildings}
-              anchor={anchor}
-              materialIds={materialIds}
-              materialConfigs={materialList}
-              onMaterialChange={updateMaterial}
-            />
+            <FreezeWhenHidden visible={activeNavTab === 'geography'} freeze={freezeHiddenPanels}>
+              <GeographyPanel
+                buildings={buildings}
+                anchor={anchor}
+                materialIds={materialIds}
+                materialConfigs={materialList}
+                onMaterialChange={updateMaterial}
+                provenance={buildingProvenance}
+                estimatedHeightScale={estimatedHeightScale}
+                onEstimatedHeightScaleChange={handleEstimatedHeightScale}
+              />
+            </FreezeWhenHidden>
           </div>
 
           <div className={activeNavTab === 'analysis' ? 'contents' : 'hidden'}>
-            <AnalysisPanel
-              tx={tx}
-              rx={rx}
-              paths={paths}
-              metrics={metrics}
-              freqGhz={freqGhz}
-              radioMap={radioMap}
-              buildings={buildings}
-              maxDepth={maxDepth}
-              solverOptions={solverOptions}
-              materials={materialList}
-              backendOnline={backendOnline}
-            />
+            <FreezeWhenHidden visible={activeNavTab === 'analysis'} freeze={freezeHiddenPanels}>
+              <AnalysisPanel
+                tx={tx}
+                rx={rx}
+                paths={paths}
+                metrics={metrics}
+                freqGhz={freqGhz}
+                radioMap={radioMap}
+                buildings={buildings}
+                maxDepth={maxDepth}
+                solverOptions={solverOptions}
+                materials={materialList}
+                backendOnline={backendOnline}
+                onPhyResultChange={setLatestPhyExport}
+              />
+            </FreezeWhenHidden>
           </div>
 
           <div className={activeNavTab === 'field_validation' ? 'contents' : 'hidden'}>
-            <FieldValidationPanel backendOnline={backendOnline} anchor={anchor} sceneBounds={sceneEnuBounds} transmitters={txs} rxArraySize={rx.antennaArraySize} buildings={buildings} freqGhz={freqGhz} maxDepth={maxDepth} solverOptions={solverOptions} materials={materialList} onShowMeasurementsIn3D={showMeasurementOverlayIn3D} onClearMeasurementOverlay={clearMeasurementOverlay} />
+            <FreezeWhenHidden visible={activeNavTab === 'field_validation'} freeze={freezeHiddenPanels}>
+              <FieldValidationPanel backendOnline={backendOnline} anchor={anchor} sceneBounds={sceneEnuBounds} transmitters={txs} rxArraySize={rx.antennaArraySize} buildings={buildings} freqGhz={freqGhz} maxDepth={maxDepth} solverOptions={solverOptions} materials={materialList} onShowMeasurementsIn3D={showMeasurementOverlayIn3D} onClearMeasurementOverlay={clearMeasurementOverlay} />
+            </FreezeWhenHidden>
           </div>
 
           <div className={activeNavTab === 'experiments' ? 'contents' : 'hidden'}>
-            <ExperimentPanel
-              backendOnline={backendOnline}
-              currentConfiguration={currentExperimentConfiguration}
-              onApplyConfiguration={handleApplyExperimentConfiguration}
-              onRetryExperiment={handleRetryExperiment}
-            />
+            <FreezeWhenHidden visible={activeNavTab === 'experiments'} freeze={freezeHiddenPanels}>
+              <ExperimentPanel
+                backendOnline={backendOnline}
+                currentConfiguration={currentExperimentConfiguration}
+                onApplyConfiguration={handleApplyExperimentConfiguration}
+                onRetryExperiment={handleRetryExperiment}
+              />
+            </FreezeWhenHidden>
           </div>
 
           <div className={activeNavTab === 'export' ? 'contents' : 'hidden'}>
-            <ExportPanel
-              buildings={buildings}
-              anchor={anchor}
-              paths={paths}
-              txs={txs}
-              rxs={rxs}
-              tx={tx}
-              rx={rx}
-              freqGhz={freqGhz}
-              maxDepth={maxDepth}
-              solverOptions={solverOptions}
-              radioMap={radioMap}
-              materials={materialList}
-              projectState={projectState}
-              autosaveStatus={autosaveStatus}
-              onImportProject={handleImportProject}
-              onResetProject={handleResetProject}
-            />
+            <FreezeWhenHidden visible={activeNavTab === 'export'} freeze={freezeHiddenPanels}>
+              <ExportPanel
+                buildings={buildings}
+                anchor={anchor}
+                paths={paths}
+                txs={txs}
+                rxs={rxs}
+                tx={tx}
+                rx={rx}
+                freqGhz={freqGhz}
+                maxDepth={maxDepth}
+                solverOptions={solverOptions}
+                radioMap={radioMap}
+                mobilitySteps={mobilitySteps}
+                mobilityExecution={mobilityExecution}
+                mobilityHandover={mobilityHandover}
+                latestPhyExport={latestPhyExport}
+                latestChannelExport={latestChannelExport}
+                latestSectorExport={latestSectorExport}
+                latestInterferenceExport={latestInterferenceExport}
+                materials={materialList}
+                projectState={projectState}
+                autosaveStatus={autosaveStatus}
+                onImportProject={handleImportProject}
+                onResetProject={handleResetProject}
+              />
+            </FreezeWhenHidden>
           </div>
 
           {/* User tips documentation helper */}

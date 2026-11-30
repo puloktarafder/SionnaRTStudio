@@ -23,14 +23,21 @@ from __future__ import annotations
 
 import io
 import csv
+import gzip
 import importlib.metadata
 import json
 import logging
+import os
 import platform
+import tempfile
 import threading
 import time
 import zipfile
 import uuid
+from pathlib import Path
+from typing import List
+
+from pydantic import BaseModel
 
 # Homebrew LLVM is keg-only. Configure Dr.Jit before importing Mitsuba so
 # direct uvicorn launches work as reliably as setup.sh/run.sh on macOS.
@@ -138,8 +145,17 @@ from .models import (
     IndoorPathMatrixSolveRequest,
     SolveRequest,
     SolveResponse,
+    BuildingFootprint,
 )
 from .osm_proxy import OSMProxyError, fetch_osm_tile
+from .scene_registry import SceneRefMiddleware, register_scene
+from .osm_file_import import (
+    SUPPORTED_SUFFIXES as OSM_FILE_SUFFIXES,
+    Bounds as OsmImportBounds,
+    OsmFileImportError,
+    detect_format as detect_osm_file_format,
+    import_osm_file,
+)
 from .measurement_validation import (
     MeasurementImportError,
     export_measurement_csv,
@@ -153,6 +169,7 @@ from .measurement_validation import (
 )
 from .measurement_matching import compute_measurement_matching_audit
 from .measurement_simulation import run_measurement_location_raytrace
+from .research_api import research_router
 from .experiment_store import (
     init_experiment_store, create_experiment, update_experiment, list_experiments,
     delete_experiment, create_preset, list_presets, delete_preset,
@@ -201,10 +218,13 @@ from .solver import (
     get_radio_map_sector_analysis,
     get_radio_map_interference_matrix,
     get_radio_map_sample_cells,
+    get_radio_map_figure_assets,
+    export_radio_map_figures_zip,
     is_indoor_radio_map,
 )
 
 app = FastAPI(title="SionnaRTStudio Backend", version="1.0.0")
+app.include_router(research_router)
 init_experiment_store()
 
 
@@ -228,6 +248,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Resolve {"sceneId": ...} into the registered building list before any
+# endpoint parses the body (see backend/scene_registry.py).
+app.add_middleware(SceneRefMiddleware)
 
 # Sionna/Mitsuba is single-threaded; serialize solves.
 _solve_lock = threading.Lock()
@@ -327,6 +350,19 @@ def api_delete_configuration_preset(preset_id: str) -> dict:
     return {"deleted": True, "id": preset_id}
 
 
+class SceneRegisterRequest(BaseModel):
+    buildings: List[BuildingFootprint]
+
+
+@app.post("/api/scenes")
+def api_register_scene(req: SceneRegisterRequest) -> dict:
+    """Register a building list once; solve requests then send only its sceneId."""
+    try:
+        return register_scene([b.model_dump(mode="json") for b in req.buildings])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/osm/query")
 def api_osm_query(req: OSMQueryRequest) -> dict:
     """Same-origin, server-side Overpass proxy for browser OSM tile requests.
@@ -346,6 +382,70 @@ def api_osm_query(req: OSMQueryRequest) -> dict:
             detail={"message": exc.message, "kind": exc.kind},
             headers=headers,
         ) from exc
+
+
+OSM_FILE_IMPORT_MAX_BYTES = int(os.environ.get("SRTS_OSM_IMPORT_MAX_BYTES", str(2 * 1024 ** 3)))
+
+
+@app.post("/api/osm/import-file")
+async def api_osm_import_file(
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=255),
+    south: float = Query(...),
+    west: float = Query(...),
+    north: float = Query(...),
+    east: float = Query(...),
+) -> Response:
+    """Import a downloaded OSM file (PBF/XML/Overpass JSON) for one bounding box.
+
+    The file is the raw request body (no python-multipart), streamed to a
+    temporary file so country-size extracts never sit in memory. The response
+    has the same shape as /api/osm/query, so the browser runs the shared parser
+    unchanged. It is gzip-compressed because city payloads are large and may
+    travel over a remote-GPU tunnel.
+    """
+    try:
+        bounds = OsmImportBounds(south=south, west=west, north=north, east=east)
+        detect_osm_file_format(filename)
+    except OsmFileImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > OSM_FILE_IMPORT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"OSM file exceeds the {OSM_FILE_IMPORT_MAX_BYTES // 1024 ** 2} MB upload limit")
+
+    # Keep the original suffix: osmium picks the reader from the file name.
+    suffix = next(s for s in OSM_FILE_SUFFIXES if filename.lower().endswith(s))
+    tmp = tempfile.NamedTemporaryFile(prefix="srts-osm-", suffix=suffix, delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        received = 0
+        with tmp:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > OSM_FILE_IMPORT_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail=f"OSM file exceeds the {OSM_FILE_IMPORT_MAX_BYTES // 1024 ** 2} MB upload limit")
+                tmp.write(chunk)
+        if received == 0:
+            raise HTTPException(status_code=400, detail="The uploaded OSM file is empty")
+        try:
+            result = await run_in_threadpool(import_osm_file, tmp_path, filename, bounds)
+        except OsmFileImportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result.stats["uploadBytes"] = received
+        logger.info("OSM file import %s (%d bytes): %s", filename, received, result.stats)
+        payload = json.dumps(
+            {"elements": result.elements, "source": f"file:{Path(filename).name}", "stats": result.stats},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return Response(
+            content=gzip.compress(payload, compresslevel=5),
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip"},
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
 
 @app.post("/api/measurements/import")
 async def api_import_measurements(request: Request, filename: str = Query(default="measurements.csv")) -> dict:
@@ -615,6 +715,29 @@ def api_radiomap(req: RadioMapRequest) -> RadioMapGrid:
     except Exception as exc:
         logger.exception("Radio-map request failed after %.2f seconds", time.perf_counter() - request_started)
         raise _solve_error(exc, "Radio map failed") from exc
+
+
+@app.get("/api/radiomap/{map_id}/figures")
+def api_radiomap_figures(map_id: str) -> dict:
+    """Return backend-generated Sionna RT plot assets for the E6 bundle."""
+    try:
+        return get_radio_map_figure_assets(map_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/radiomap/{map_id}/figures.zip")
+def api_radiomap_figures_zip(map_id: str):
+    """Download only original Sionna RT/backend channel figures as a ZIP."""
+    try:
+        payload = export_radio_map_figures_zip(map_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="sionna_rt_figures_{map_id[:12]}.zip"'},
+    )
 
 
 @app.get("/api/radiomap/{map_id}/tx/{tx_index}/export.csv")

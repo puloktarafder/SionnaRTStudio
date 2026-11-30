@@ -59,6 +59,8 @@ function disposeObject3D(
         'envMap', 'lightMap', 'metalnessMap', 'normalMap', 'roughnessMap', 'specularMap',
       ]) {
         const texture = materialMaps[property];
+        // Cached label textures are shared across rebuilds; never free them here.
+        if (texture instanceof THREE.Texture && texture.userData.srtsSharedLabel) continue;
         if (texture instanceof THREE.Texture && !disposed.textures.has(texture)) {
           disposed.textures.add(texture);
           texture.dispose();
@@ -152,7 +154,22 @@ function simplifyPreviewPoints(points: ENUVector[], toleranceMeters: number): EN
 }
 
 // A camera-facing text label (e.g. "Tx 1") rendered as a sprite, for the 3D scene.
-function makeLabelSprite(text: string, borderColor: string): THREE.Sprite {
+// Device labels are rebuilt whenever the device layer redraws. Painting a canvas
+// and uploading a new GPU texture each time is the expensive part, so the
+// texture for a given text/colour pair is drawn once and shared. The cache is
+// bounded; evicted textures are released explicitly.
+const LABEL_TEXTURE_CACHE_LIMIT = 256;
+const labelTextureCache = new Map<string, { texture: THREE.CanvasTexture; aspect: number }>();
+
+function getLabelTexture(text: string, borderColor: string): { texture: THREE.CanvasTexture; aspect: number } {
+  const key = `${borderColor}\u0000${text}`;
+  const cached = labelTextureCache.get(key);
+  if (cached) {
+    // Refresh LRU position.
+    labelTextureCache.delete(key);
+    labelTextureCache.set(key, cached);
+    return cached;
+  }
   const fontSize = 48;
   const pad = 18;
   const measure = document.createElement('canvas').getContext('2d')!;
@@ -175,10 +192,23 @@ function makeLabelSprite(text: string, borderColor: string): THREE.Sprite {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.minFilter = THREE.LinearFilter;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+  tex.userData.srtsSharedLabel = true;
+  const entry = { texture: tex, aspect: canvas.width / canvas.height };
+  labelTextureCache.set(key, entry);
+  if (labelTextureCache.size > LABEL_TEXTURE_CACHE_LIMIT) {
+    const oldestKey = labelTextureCache.keys().next().value as string;
+    labelTextureCache.get(oldestKey)?.texture.dispose();
+    labelTextureCache.delete(oldestKey);
+  }
+  return entry;
+}
+
+function makeLabelSprite(text: string, borderColor: string): THREE.Sprite {
+  const { texture, aspect } = getLabelTexture(text, borderColor);
+  const mat = new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false });
   const sprite = new THREE.Sprite(mat);
   const worldH = 7; // label height in world units
-  sprite.scale.set((worldH * canvas.width) / canvas.height, worldH, 1);
+  sprite.scale.set(worldH * aspect, worldH, 1);
   sprite.renderOrder = 20;
   return sprite;
 }
@@ -1639,6 +1669,36 @@ export function ThreeStudio({
     }
 
     // 7. NODE RENDERING (Tx and Rx panel tower model representations)
+    // Outdoor active-RX objects, kept so mobility playback can move them
+    // without rebuilding every transmitter, mast and label on each waypoint.
+    let outdoorRxNode: { dome: THREE.Mesh; pole: THREE.Mesh; label: THREE.Sprite; builtPoleHeight: number } | null = null;
+
+    function outdoorRxPlacement(current: typeof stateRef.current) {
+      const playbackPosition = current.activeMode === 'playback' ? current.mobilityRxPosition : null;
+      const rxEnuPos = playbackPosition ? { ...playbackPosition, z: 0 } : { ...current.rx.enu };
+      const rxBaseZ = rooftopHeightAt(rxEnuPos);
+      const rxHeight = playbackPosition ? playbackPosition.z : rxBaseZ + current.rx.height;
+      return { rxThreePos: enuToThree({ ...rxEnuPos, z: rxHeight }), rxHeight };
+    }
+
+    // Playback fast path: only the moving RX changed. Returns false when the
+    // device layer must be rebuilt instead (e.g. nothing to move yet).
+    function moveRxNode3D(): boolean {
+      const current = stateRef.current;
+      // Indoor devices do not depend on the playback position; the indoor
+      // moving marker belongs to the trajectory layer.
+      if (current.indoorScene) return true;
+      const node = outdoorRxNode;
+      if (!node || node.dome.parent !== receiverGroup || node.builtPoleHeight <= 0) return false;
+      const { rxThreePos, rxHeight } = outdoorRxPlacement(current);
+      if (!(rxHeight > 0)) return false;
+      node.dome.position.copy(rxThreePos);
+      node.pole.scale.set(1, rxHeight / node.builtPoleHeight, 1);
+      node.pole.position.set(rxThreePos.x, rxHeight / 2, rxThreePos.z);
+      node.label.position.set(rxThreePos.x, rxThreePos.y + 6, rxThreePos.z);
+      return true;
+    }
+
     function drawNodes3D() {
       const current = stateRef.current;
 
@@ -1827,6 +1887,7 @@ export function ThreeStudio({
       // Outdoor device previews retain the original rendering path.
       clearGroup(transmitterGroup);
       clearGroup(receiverGroup);
+      outdoorRxNode = null;
 
       // Exact original OSM footprint lookup; preview LOD does not affect roof height.
       const rooftopZ = rooftopHeightAt;
@@ -1919,14 +1980,7 @@ export function ThreeStudio({
 
       // Draw Receiver Terminal (RX). During mobility playback, use the selected
       // solved sample directly so animation does not mutate the editable Rx state.
-      const rxEnuPos = current.activeMode === 'playback' && current.mobilityRxPosition
-        ? { ...current.mobilityRxPosition, z: 0 }
-        : { ...current.rx.enu };
-      const rxBaseZ = rooftopZ(rxEnuPos);
-      const rxHeight = current.activeMode === 'playback' && current.mobilityRxPosition
-        ? current.mobilityRxPosition.z
-        : rxBaseZ + current.rx.height;
-      const rxThreePos = enuToThree({ ...rxEnuPos, z: rxHeight });
+      const { rxThreePos, rxHeight } = outdoorRxPlacement(current);
 
       // Clean glowing reception dome
       const deviceGeom = new THREE.SphereGeometry(1.2, 16, 16);
@@ -1945,6 +1999,7 @@ export function ThreeStudio({
       const rxLabel = makeLabelSprite(current.rx.name, '#a9c2c9');
       rxLabel.position.set(rxThreePos.x, rxThreePos.y + 6, rxThreePos.z);
       receiverGroup.add(rxLabel);
+      outdoorRxNode = { dome: deviceMesh, pole: devicePoleMesh, label: rxLabel, builtPoleHeight: rxHeight };
 
       // ── Markers for the OTHER (non-active) transmitters & receivers ───────
       // The active Tx/Rx already render above with full tower/device geometry;
@@ -2252,8 +2307,48 @@ export function ThreeStudio({
     }
 
 
+    // Indoor moving-RX marker, kept so playback steps only move it.
+    let indoorPlaybackMarker: THREE.Mesh | null = null;
+    let trajectoryHasPoints = false;
+
+    function trajectoryMarkerScale(current: typeof stateRef.current): number {
+      const bounds = current.indoorScene?.canonicalBounds;
+      const span = bounds
+        ? Math.min(Number(bounds.maximum[0]) - Number(bounds.minimum[0]), Number(bounds.maximum[1]) - Number(bounds.minimum[1]))
+        : 0;
+      return current.indoorScene ? Math.max(0.035, Math.min(0.10, span * 0.012)) : 1;
+    }
+
+    // Playback marker is separate from the editable/static RX device. That
+    // keeps the selected viewport device and its antenna orientation intact.
+    function updateTrajectoryPlaybackMarker() {
+      const current = stateRef.current;
+      const show = trajectoryHasPoints && Boolean(current.indoorScene) && current.activeMode === 'playback' && current.mobilityRxPosition;
+      if (!show) {
+        if (indoorPlaybackMarker) {
+          trajectoryGroup.remove(indoorPlaybackMarker);
+          disposeObject3D(indoorPlaybackMarker, { geometries: new Set(), materials: new Set(), textures: new Set() });
+          indoorPlaybackMarker = null;
+        }
+        return;
+      }
+      if (!indoorPlaybackMarker || indoorPlaybackMarker.parent !== trajectoryGroup) {
+        const moving = new THREE.Mesh(
+          new THREE.SphereGeometry(trajectoryMarkerScale(current) * 1.7, 16, 12),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.96 }),
+        );
+        moving.name = 'indoor-mobility-rx-playback-marker';
+        trajectoryGroup.add(moving);
+        indoorPlaybackMarker = moving;
+      }
+      const position = current.mobilityRxPosition!;
+      indoorPlaybackMarker.position.copy(canonicalToThreePosition([position.x, position.y, position.z]));
+    }
+
     function drawTrajectory3D() {
       clearGroup(trajectoryGroup);
+      indoorPlaybackMarker = null;
+      trajectoryHasPoints = false;
 
       const current = stateRef.current;
       const indoor = Boolean(current.indoorScene);
@@ -2261,6 +2356,7 @@ export function ThreeStudio({
         ? point.coordinateFrame === 'indoor_scene_local'
         : point.coordinateFrame !== 'indoor_scene_local');
       if (visiblePoints.length === 0) return;
+      trajectoryHasPoints = true;
 
       const pts = visiblePoints.map((point) => indoor
         ? canonicalToThreePosition([point.enu.x, point.enu.y, point.enu.z])
@@ -2271,11 +2367,7 @@ export function ThreeStudio({
         trajectoryGroup.add(new THREE.Line(geom, mat));
       }
 
-      const bounds = current.indoorScene?.canonicalBounds;
-      const span = bounds
-        ? Math.min(Number(bounds.maximum[0]) - Number(bounds.minimum[0]), Number(bounds.maximum[1]) - Number(bounds.minimum[1]))
-        : 0;
-      const markerScale = indoor ? Math.max(0.035, Math.min(0.10, span * 0.012)) : 1;
+      const markerScale = trajectoryMarkerScale(current);
       const markerGeometry = new THREE.SphereGeometry(1, 12, 12);
       const markerMaterial = new THREE.MeshBasicMaterial();
       const markers = new THREE.InstancedMesh(markerGeometry, markerMaterial, pts.length);
@@ -2295,21 +2387,7 @@ export function ThreeStudio({
       markers.computeBoundingSphere();
       trajectoryGroup.add(markers);
 
-      // Playback marker is separate from the editable/static RX device. That
-      // keeps the selected viewport device and its antenna orientation intact.
-      if (indoor && current.activeMode === 'playback' && current.mobilityRxPosition) {
-        const moving = new THREE.Mesh(
-          new THREE.SphereGeometry(markerScale * 1.7, 16, 12),
-          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.96 }),
-        );
-        moving.position.copy(canonicalToThreePosition([
-          current.mobilityRxPosition.x,
-          current.mobilityRxPosition.y,
-          current.mobilityRxPosition.z,
-        ]));
-        moving.name = 'indoor-mobility-rx-playback-marker';
-        trajectoryGroup.add(moving);
-      }
+      updateTrajectoryPlaybackMarker();
     }
 
     // Field-measurement overlay: one point per unique GPS location. The point
@@ -2666,12 +2744,16 @@ export function ThreeStudio({
       const p = prev ?? ({} as Snapshot);
 
       if (!first && c.showOutlines !== p.showOutlines) void rebuildBuildings3D();
-      if (first || c.tx !== p.tx || c.rx !== p.rx || c.txs !== p.txs || c.rxs !== p.rxs ||
+      const nodeInputsChanged = first || c.tx !== p.tx || c.rx !== p.rx || c.txs !== p.txs || c.rxs !== p.rxs ||
           c.activeTxId !== p.activeTxId || c.activeRxId !== p.activeRxId ||
-          c.activeMode !== p.activeMode || c.mobilityRxPosition !== p.mobilityRxPosition ||
+          c.activeMode !== p.activeMode ||
           c.freqGhz !== p.freqGhz || c.solverOptions !== p.solverOptions ||
-          c.showOutlines !== p.showOutlines) {
+          c.showOutlines !== p.showOutlines || c.indoorScene !== p.indoorScene;
+      if (nodeInputsChanged) {
         drawNodes3D();
+      } else if (c.mobilityRxPosition !== p.mobilityRxPosition) {
+        // Mobility playback step: move the RX instead of rebuilding all devices.
+        if (!moveRxNode3D()) drawNodes3D();
       }
       if (first || c.paths !== p.paths || c.matrixPaths !== p.matrixPaths ||
           c.activeMode !== p.activeMode || c.showRaysOnHeatmap !== p.showRaysOnHeatmap) {
@@ -2695,7 +2777,11 @@ export function ThreeStudio({
         // Clearing the selection removes the locator without moving the camera.
         drawRadioMap3D();
       }
-      if (first || c.trajectoryPoints !== p.trajectoryPoints || c.mobilityRxPosition !== p.mobilityRxPosition || c.activeMode !== p.activeMode) drawTrajectory3D();
+      if (first || c.trajectoryPoints !== p.trajectoryPoints || c.activeMode !== p.activeMode || c.indoorScene !== p.indoorScene) {
+        drawTrajectory3D();
+      } else if (c.mobilityRxPosition !== p.mobilityRxPosition) {
+        updateTrajectoryPlaybackMarker();
+      }
       const overlayPointsChanged = first || c.measurementOverlayPoints !== p.measurementOverlayPoints;
       if (overlayPointsChanged || c.measurementOverlayVisible !== p.measurementOverlayVisible || c.anchor !== p.anchor) {
         drawMeasurementOverlay3D();

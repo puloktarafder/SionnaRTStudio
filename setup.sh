@@ -265,6 +265,30 @@ else
 fi
 
 echo
+# Keep the optional test client dependency in the SAME interpreter used by pytest.
+# Starlette's TestClient imports httpx2 first; installing pytest alone is not enough.
+SRTS_TEST_PY="${SRTS_PYTHON:-./.venv/bin/python}"
+if [ -f "backend/requirements-test.txt" ]; then
+  echo "── Backend test dependencies (project Python) ────────────────────"
+  echo "▶ Python : $SRTS_TEST_PY"
+  "$SRTS_TEST_PY" -m pip install -r backend/requirements-test.txt
+  "$SRTS_TEST_PY" - <<'PYTEST_DEPS_CHECK'
+import importlib.util
+import sys
+
+missing = [name for name in ("pytest", "httpx2") if importlib.util.find_spec(name) is None]
+print("Test interpreter:", sys.executable)
+for name in ("pytest", "httpx2"):
+    spec = importlib.util.find_spec(name)
+    print(f"{name}:", spec.origin if spec else "MISSING")
+if missing:
+    raise SystemExit("Missing backend test dependencies: " + ", ".join(missing))
+from starlette.testclient import TestClient
+print("Starlette TestClient import: PASS")
+PYTEST_DEPS_CHECK
+fi
+
+echo
 echo "── Ray-tracing backend check ────────────────────────────────────"
 # Which Mitsuba variant this machine can actually initialize decides whether the
 # backend can serve at all. Resolve it now, while we can still explain the fix,

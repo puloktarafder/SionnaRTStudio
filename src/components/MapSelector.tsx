@@ -11,7 +11,8 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { GeoAnchor, Transmitter, Receiver } from '../types';
 import { RequestTimeoutError, withRequestTimeout } from '../utils';
-import { Search, MapPin, CloudDownload, RotateCcw } from 'lucide-react';
+import { Search, MapPin, CloudDownload, RotateCcw, FileUp } from 'lucide-react';
+import { OSM_FILE_ACCEPT } from '../api';
 
 interface MapSelectorProps {
   anchor: GeoAnchor;
@@ -23,6 +24,8 @@ interface MapSelectorProps {
   onTxUpdate: (tx: Transmitter) => void;
   onRxUpdate: (rx: Receiver) => void;
   onDownloadOSM: (bounds: L.LatLngBounds) => void;
+  /** Import a downloaded OSM file (.osm.pbf/.osm/.json), clipped to the selection. */
+  onImportOsmFile?: (file: File, bounds: L.LatLngBounds) => void;
   onResetProject: () => void;
   isLoading: boolean;
   downloadProgress: string;
@@ -57,12 +60,14 @@ export function MapSelector({
   onTxUpdate,
   onRxUpdate,
   onDownloadOSM,
+  onImportOsmFile,
   onResetProject,
   isLoading,
   downloadProgress,
   trajectoryPoints
 }: MapSelectorProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
+  const osmFileInputRef = useRef<HTMLInputElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerTxRef = useRef<L.Marker | null>(null);
   const markerRxRef = useRef<L.Marker | null>(null);
@@ -340,6 +345,15 @@ export function MapSelector({
     onDownloadOSM(bounds);
   };
 
+  const handleOsmFileChosen = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // Reset so choosing the same file again still triggers a change event.
+    event.target.value = '';
+    if (!file || !bboxInfo || !onImportOsmFile) return;
+    const bounds = L.latLngBounds([bboxInfo.s, bboxInfo.w], [bboxInfo.n, bboxInfo.e]);
+    onImportOsmFile(file, bounds);
+  };
+
   return (
     <div id="map-selection-sub" className="flex flex-col gap-3.5 panel p-4">
       <div className="flex items-center justify-between">
@@ -468,6 +482,33 @@ export function MapSelector({
             Reset
           </button>
         </div>
+
+        {onImportOsmFile && (
+          <div className="flex flex-col gap-1">
+            <input
+              ref={osmFileInputRef}
+              type="file"
+              accept={OSM_FILE_ACCEPT}
+              className="hidden"
+              onChange={handleOsmFileChosen}
+              id="input-osm-file-import"
+            />
+            <button
+              type="button"
+              onClick={() => osmFileInputRef.current?.click()}
+              id="btn-import-osm-file"
+              disabled={isLoading || !bboxInfo}
+              title="Use a downloaded OSM extract instead of the public Overpass servers"
+              className="w-full bg-white hover:bg-[#f5f3ec] text-slate-700 text-[13px] font-bold py-2 px-3 rounded flex items-center justify-center gap-1.5 transition cursor-pointer border border-[var(--line)] disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <FileUp className="w-4 h-4" />
+              Import OSM file (.osm.pbf / .osm / .json)
+            </button>
+            <span className="text-[11px] text-slate-600 font-mono">
+              Offline alternative for large areas (e.g. a city extract from Geofabrik or BBBike). Only the selection above is imported.
+            </span>
+          </div>
+        )}
 
         {(isLoading || downloadProgress) && (
           <div className={`mt-2 p-2.5 bg-[#ebe7dc] text-[#cc785c] text-[12px] font-mono border border-[#e3e0d6] rounded flex flex-col gap-1.5 ${isLoading ? 'animate-pulse' : ''}`} role="status" aria-live="polite">

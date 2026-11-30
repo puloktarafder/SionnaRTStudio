@@ -25,7 +25,9 @@ import {
   MeasurementMatchingAudit,
   MeasurementRayTraceResult, startMeasurementRayTraceJob, getMeasurementRayTraceJob,
   cancelMeasurementRayTraceJob,
+  RsrpEquivalentModel,
 } from '../api';
+import { NumberField } from './NumberField';
 import { GeoAnchor, Transmitter, BuildingFootprint, SolverOptions, MaterialConfig, MeasurementOverlayPoint } from '../types';
 import { buildAllMeasurementOverlayPoints, buildMeasurementOverlayPoints, MeasurementOverlaySourceRow } from '../lib/measurementOverlay';
 import { safeCreateExperiment, safeUpdateExperiment, sha256Json, summarizeMeasurementRayTrace } from '../lib/experimentLogging';
@@ -86,6 +88,15 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
   const [raytracePathSamples, setRaytracePathSamples] = useState(solverOptions.pathSamplesPerSource);
   const [raytracePathSeed, setRaytracePathSeed] = useState(solverOptions.pathSeed);
   const [raytraceResult, setRaytraceResult] = useState<MeasurementRayTraceResult | null>(null);
+  // Explicit RSRP-equivalent model (TS 38.215 RSRP is per resource element).
+  const [rsrpModelEnabled, setRsrpModelEnabled] = useState(false);
+  const [rsrpTxPowerReference, setRsrpTxPowerReference] = useState<RsrpEquivalentModel['txPowerReference']>('total_channel_power');
+  const [rsrpGrid, setRsrpGrid] = useState<RsrpEquivalentModel['resourceGrid']>('nr_fr1');
+  const [rsrpBandwidthMhz, setRsrpBandwidthMhz] = useState(100);
+  const [rsrpScsKhz, setRsrpScsKhz] = useState<RsrpEquivalentModel['subcarrierSpacingKhz']>(30);
+  const [rsrpPrbOverride, setRsrpPrbOverride] = useState(0);
+  const [rsrpUeGainDbi, setRsrpUeGainDbi] = useState(0);
+  const [rsrpUeLossDb, setRsrpUeLossDb] = useState(0);
   const [raytraceJobId, setRaytraceJobId] = useState<string | null>(null);
   const [raytraceExperimentId, setRaytraceExperimentId] = useState<string | null>(null);
   const [raytraceProgress, setRaytraceProgress] = useState(0);
@@ -341,6 +352,15 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
       setError('The selected transmitter is no longer part of the active scene. Run the radio identity audit again.');
       return;
     }
+    const rsrpModel: RsrpEquivalentModel | null = rsrpModelEnabled ? {
+      txPowerReference: rsrpTxPowerReference,
+      resourceGrid: rsrpGrid,
+      channelBandwidthMhz: rsrpTxPowerReference === 'total_channel_power' && rsrpPrbOverride <= 0 ? rsrpBandwidthMhz : null,
+      subcarrierSpacingKhz: rsrpGrid === 'lte' ? 15 : rsrpScsKhz,
+      numPrb: rsrpTxPowerReference === 'total_channel_power' && rsrpPrbOverride > 0 ? rsrpPrbOverride : null,
+      ueAntennaGainDbi: rsrpUeGainDbi,
+      ueLossDb: rsrpUeLossDb,
+    } : null;
     const request = {
       anchorLatitude: anchor.latitude,
       anchorLongitude: anchor.longitude,
@@ -355,6 +375,7 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
       rxHeightM: raytraceRxHeight,
       sampleCount: raytraceSampleCount,
       rxArraySize,
+      rsrpModel,
     };
     const startedAtUtc = new Date().toISOString();
     raytraceStartedAt.current = performance.now();
@@ -363,7 +384,7 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
     const configuration = {
       datasetId: selectedId, profile: matchingAudit.selectedProfile, tx: selectedTx,
       freqGhz, maxDepth: raytraceMaxDepth, solverOptions: request.options, materials,
-      rxHeightM: raytraceRxHeight, rxArraySize, sampleCount: raytraceSampleCount,
+      rxHeightM: raytraceRxHeight, rxArraySize, sampleCount: raytraceSampleCount, rsrpModel,
       scene: { anchor, sceneBounds, buildingCount: buildings.length, geometryFingerprint: await sha256Json(buildings).catch(() => '') },
     };
     const replay = {
@@ -375,7 +396,7 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
       name: `Measurement RT · ${selectedTx.name} · PCI ${matchingAudit.selectedProfile.pci}`,
       kind: 'measurement_raytrace', status: 'running', startedAtUtc,
       seed: raytracePathSeed, configuration,
-      parameters: { datasetId: selectedId, profileId: matchingAudit.selectedProfile.profileId, txId: selectedTx.id, freqGhz, maxDepth: raytraceMaxDepth, rxHeightM: raytraceRxHeight, sampleCount: raytraceSampleCount, pathSamplesPerSource: raytracePathSamples, pathSeed: raytracePathSeed },
+      parameters: { datasetId: selectedId, profileId: matchingAudit.selectedProfile.profileId, txId: selectedTx.id, freqGhz, maxDepth: raytraceMaxDepth, rxHeightM: raytraceRxHeight, sampleCount: raytraceSampleCount, pathSamplesPerSource: raytracePathSamples, pathSeed: raytracePathSeed, rsrpModel },
       results: { status: 'queued' }, replay,
     });
     setRaytraceExperimentId(experiment?.id ?? null);
@@ -486,7 +507,8 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
       'sampleIndex', 'firstTimestampUtc', 'lastTimestampUtc', 'latitude', 'longitude',
       'eastM', 'northM', 'rxHeightAglM', 'sourceRowCount', 'sourceRows',
       'measuredRsrpMedianDbm', 'measuredRsrqMedianDb', 'measuredSinrMedianDb',
-      'simulatedTotalRxPowerDbm', 'simulatedChannelGainDb', 'losStatus', 'numPaths',
+      'simulatedTotalRxPowerDbm', 'simulatedChannelGainDb', 'rsrpEquivalentDbm', 'rsrpEquivalentErrorDb',
+      'rsrpEquivalentOffsetDb', 'losStatus', 'numPaths',
       'rmsDelaySpreadNs', 'strongestPathPowerDbm', 'strongestPathType', 'maxDopplerHz',
       'withinSceneEnvelope', 'simulationValid', 'configurationFingerprint',
       'effectiveFrequencyGhz', 'txPowerDbm', 'txPowerReference', 'txArraySize', 'txPattern',
@@ -516,6 +538,7 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
         pathSamplesPerSource: cfg.pathSolver.pathSamplesPerSource,
         pathSeed: cfg.pathSolver.pathSeed,
         sceneGeometryFingerprint: cfg.scene.geometryFingerprint,
+        rsrpEquivalentOffsetDb: raytraceResult.rsrpEquivalentModel?.totalOffsetDb,
       };
       return columns.map((key) => quote(values[key])).join(',');
     })];
@@ -540,6 +563,8 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
       noPathCount: raytraceResult.noPathCount,
       medianSimulatedTotalRxPowerDbm: raytraceResult.medianSimulatedTotalRxPowerDbm,
       medianSimulatedChannelGainDb: raytraceResult.medianSimulatedChannelGainDb,
+      rsrpEquivalentModel: raytraceResult.rsrpEquivalentModel ?? null,
+      rsrpEquivalentErrorStatistics: raytraceResult.rsrpEquivalentErrorStatistics ?? null,
       warnings: raytraceResult.warnings,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -850,6 +875,48 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
                   <input type="number" min="0" max="2147483647" step="1" value={raytracePathSeed} onChange={(e) => { setRaytracePathSeed(Number(e.target.value)); setRaytraceResult(null); }} className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)]" disabled={busy !== null}/>
                 </label>
               </div>
+              <fieldset id="rsrp-equivalent-model" className="rounded-lg border border-[var(--line)] p-3 flex flex-col gap-2">
+                <label className="flex items-center gap-2 text-sm font-semibold text-[var(--text-hi)]">
+                  <input type="checkbox" checked={rsrpModelEnabled} onChange={(e) => { setRsrpModelEnabled(e.target.checked); setRaytraceResult(null); }} disabled={busy !== null} />
+                  RSRP-equivalent model (residuals vs. measured RSRP)
+                </label>
+                <p className="text-[11px] text-[var(--text-lo)]">RSRP is the power of one reference-signal resource element (TS 38.215). With TX power as total channel power and a flat PSD: RSRP_eq = P_rx,total − 10·log10(12·N_PRB) + G_UE − L_UE. Every assumption is stored with the run and its fingerprint.</p>
+                {rsrpModelEnabled && <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+                  <label className="text-xs flex flex-col gap-1">TX power reference
+                    <select className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)]" value={rsrpTxPowerReference} onChange={(e) => { setRsrpTxPowerReference(e.target.value as RsrpEquivalentModel['txPowerReference']); setRaytraceResult(null); }}>
+                      <option value="total_channel_power">Total channel power</option>
+                      <option value="per_resource_element">Per resource element (EPRE)</option>
+                    </select>
+                  </label>
+                  {rsrpTxPowerReference === 'total_channel_power' && <>
+                    <label className="text-xs flex flex-col gap-1">Resource grid
+                      <select className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)]" value={rsrpGrid} onChange={(e) => { const grid = e.target.value as RsrpEquivalentModel['resourceGrid']; setRsrpGrid(grid); if (grid === 'lte' && rsrpBandwidthMhz > 20) setRsrpBandwidthMhz(20); setRaytraceResult(null); }}>
+                        <option value="nr_fr1">NR FR1 (TS 38.104)</option>
+                        <option value="lte">LTE (TS 36.101)</option>
+                      </select>
+                    </label>
+                    <label className="text-xs flex flex-col gap-1">Channel bandwidth (MHz)
+                      <select className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)]" value={rsrpBandwidthMhz} disabled={rsrpPrbOverride > 0} onChange={(e) => { setRsrpBandwidthMhz(Number(e.target.value)); setRaytraceResult(null); }}>
+                        {(rsrpGrid === 'lte' ? [1.4, 3, 5, 10, 15, 20] : [5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100]).map((bw) => <option key={bw} value={bw}>{bw}</option>)}
+                      </select>
+                    </label>
+                    {rsrpGrid === 'nr_fr1' && <label className="text-xs flex flex-col gap-1">Subcarrier spacing (kHz)
+                      <select className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)]" value={rsrpScsKhz} disabled={rsrpPrbOverride > 0} onChange={(e) => { setRsrpScsKhz(Number(e.target.value) as RsrpEquivalentModel['subcarrierSpacingKhz']); setRaytraceResult(null); }}>
+                        {[15, 30, 60].map((scs) => <option key={scs} value={scs}>{scs}</option>)}
+                      </select>
+                    </label>}
+                    <label className="text-xs flex flex-col gap-1">N_PRB override (0 = from table)
+                      <NumberField value={rsrpPrbOverride} onChange={(v) => { setRsrpPrbOverride(v); setRaytraceResult(null); }} integer min={0} max={275} step={1} className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)] font-mono" />
+                    </label>
+                  </>}
+                  <label className="text-xs flex flex-col gap-1">UE antenna gain (dBi)
+                    <NumberField value={rsrpUeGainDbi} onChange={(v) => { setRsrpUeGainDbi(v); setRaytraceResult(null); }} min={-20} max={20} step={0.5} className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)] font-mono" />
+                  </label>
+                  <label className="text-xs flex flex-col gap-1">UE losses (dB)
+                    <NumberField value={rsrpUeLossDb} onChange={(v) => { setRsrpUeLossDb(v); setRaytraceResult(null); }} min={0} max={40} step={0.5} className="rounded-md border border-[var(--line)] bg-[var(--page)] px-2 py-2 text-sm text-[var(--text-hi)] font-mono" />
+                  </label>
+                </div>}
+              </fieldset>
               <p className="text-[11px] text-[var(--text-lo)]">Depth, samples per source, and seed are recorded for this run. For a convergence comparison, keep the dataset, TX, sampled GPS locations, UE height, antennas, materials, and seed fixed; change only one solver setting at a time.</p>
               <div className="flex flex-wrap items-center gap-2">
                 <button type="button" onClick={() => void runLocationRayTrace()} disabled={!backendOnline || busy !== null || !matchingAuditMatchesCurrentScene || !raytraceTxId || !Number.isFinite(raytraceRxHeight) || raytraceRxHeight < 0.2 || raytraceRxHeight > 10 || !Number.isInteger(raytracePathSeed) || raytracePathSeed < 0 || raytracePathSeed > 2147483647} className="rounded-md bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-white disabled:opacity-50 flex items-center gap-2">
@@ -870,6 +937,26 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
                   <StatCard label="Median channel gain" value={raytraceResult.medianSimulatedChannelGainDb == null ? '—' : `${fmt(raytraceResult.medianSimulatedChannelGainDb)} dB`} detail="Simulated total Rx minus TX power"/>
                   <StatCard label="Measured RSRP median" value={raytraceResult.medianMeasuredRsrpDbm == null ? '—' : `${fmt(raytraceResult.medianMeasuredRsrpDbm)} dBm`} detail="Separate modem SS-RSRP metric"/>
                 </div>
+                {raytraceResult.rsrpEquivalentErrorStatistics && raytraceResult.rsrpEquivalentModel && (() => {
+                  const stats = raytraceResult.rsrpEquivalentErrorStatistics!;
+                  const model = raytraceResult.rsrpEquivalentModel!;
+                  return (
+                    <div id="rsrp-equivalent-statistics" className="rounded-lg border border-[var(--line)] p-3 flex flex-col gap-2">
+                      <strong className="text-sm">RSRP-equivalent vs. measured RSRP · residual = simulated − measured</strong>
+                      <div className="grid grid-cols-2 xl:grid-cols-6 gap-3">
+                        <StatCard label="Pairs (n)" value={String(stats.count)} detail={`${stats.excludedNoPath ?? 0} no path · ${stats.excludedNoMeasurement ?? 0} no RSRP`}/>
+                        <StatCard label="Bias (mean error)" value={stats.bias == null ? '—' : `${fmt(stats.bias)} dB`} detail="Constant offset; calibratable"/>
+                        <StatCard label="Std. dev. of error" value={stats.stdError == null ? '—' : `${fmt(stats.stdError)} dB`} detail="Model quality after bias removal (n−1)"/>
+                        <StatCard label="RMSE" value={stats.rmse == null ? '—' : `${fmt(stats.rmse)} dB`} detail="rmse² = bias² + variance"/>
+                        <StatCard label="MAE" value={stats.mae == null ? '—' : `${fmt(stats.mae)} dB`} detail={`P90 |e| ${stats.p90AbsoluteError == null ? '—' : fmt(stats.p90AbsoluteError)} dB`}/>
+                        <StatCard label="Pearson r" value={stats.pearsonR == null ? '—' : fmt(stats.pearsonR, 3)} detail="Simulated vs. measured"/>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-lo)]">
+                        Applied offset {fmt(model.totalOffsetDb)} dB ({model.txPowerReference === 'total_channel_power' ? `${model.numResourceElements} REs = ${model.numPrb} PRB × 12, ${model.numPrbSource}` : 'TX power is EPRE'}; UE {fmt(model.ueAntennaGainDbi)} dBi − {fmt(model.ueLossDb)} dB). {model.assumptions.join(' ')}
+                      </p>
+                    </div>
+                  );
+                })()}
                 <div className="rounded-md bg-[var(--page)] p-3 text-xs flex flex-wrap gap-x-5 gap-y-1">
                   <span>TX: <strong>{raytraceResult.transmitter.txName}</strong></span><span>RT frequency: <strong>{fmt(raytraceResult.frequencyGhz, 5)} GHz</strong> ({raytraceResult.frequencySource})</span><span>NR-ARFCN: <strong>{raytraceResult.profile.arfcn ?? '—'}</strong></span><span>Depth: <strong>{raytraceResult.maxDepth}</strong></span><span>UE height: <strong>{fmt(raytraceResult.rxHeightAglM, 1)} m AGL</strong></span>
                 </div>
@@ -890,7 +977,7 @@ export function FieldValidationPanel({ backendOnline, anchor, sceneBounds, trans
                   <div className="text-[10px] text-[var(--text-lo)] break-all">Configuration fingerprint: <span className="font-mono">{raytraceResult.configurationFingerprint}</span></div>
                   {raytraceResult.rfConfiguration.physicalCalibrationWarnings.map((warning, i) => <p key={i} className="text-xs text-amber-800">• {warning}</p>)}
                 </div>
-                <div className="overflow-x-auto rounded-lg border border-[var(--line)]"><table className="w-full text-xs min-w-[1050px]"><thead className="bg-[var(--page)] text-[var(--text-lo)]"><tr>{['#','UTC time','Measured RSRP','Simulated total Rx','Channel gain','LOS/NLOS','Paths','RMS delay','Latitude','Longitude'].map((x) => <th key={x} className="text-left p-2 whitespace-nowrap">{x}</th>)}</tr></thead><tbody>{raytraceResult.results.map((row) => <tr key={row.sampleIndex} className="border-t border-[var(--line)]"><td className="p-2 font-mono">{row.sampleIndex}</td><td className="p-2 font-mono whitespace-nowrap">{row.firstTimestampUtc ?? '—'}</td><td className="p-2 font-mono">{row.measuredRsrpMedianDbm == null ? '—' : `${fmt(row.measuredRsrpMedianDbm)} dBm`}</td><td className="p-2 font-mono">{row.simulatedTotalRxPowerDbm == null ? 'No path' : `${fmt(row.simulatedTotalRxPowerDbm)} dBm`}</td><td className="p-2 font-mono">{row.simulatedChannelGainDb == null ? '—' : `${fmt(row.simulatedChannelGainDb)} dB`}</td><td className="p-2">{row.numPaths ? row.losStatus : 'No path'}</td><td className="p-2 font-mono">{row.numPaths}</td><td className="p-2 font-mono">{fmt(row.rmsDelaySpreadNs, 1)} ns</td><td className="p-2 font-mono">{fmt(row.latitude, 6)}</td><td className="p-2 font-mono">{fmt(row.longitude, 6)}</td></tr>)}</tbody></table></div>
+                <div className="overflow-x-auto rounded-lg border border-[var(--line)]"><table className="w-full text-xs min-w-[1050px]"><thead className="bg-[var(--page)] text-[var(--text-lo)]"><tr>{['#','UTC time','Measured RSRP','Simulated total Rx',...(raytraceResult.rsrpEquivalentModel ? ['RSRP-equivalent','Residual'] : []),'Channel gain','LOS/NLOS','Paths','RMS delay','Latitude','Longitude'].map((x) => <th key={x} className="text-left p-2 whitespace-nowrap">{x}</th>)}</tr></thead><tbody>{raytraceResult.results.map((row) => <tr key={row.sampleIndex} className="border-t border-[var(--line)]"><td className="p-2 font-mono">{row.sampleIndex}</td><td className="p-2 font-mono whitespace-nowrap">{row.firstTimestampUtc ?? '—'}</td><td className="p-2 font-mono">{row.measuredRsrpMedianDbm == null ? '—' : `${fmt(row.measuredRsrpMedianDbm)} dBm`}</td><td className="p-2 font-mono">{row.simulatedTotalRxPowerDbm == null ? 'No path' : `${fmt(row.simulatedTotalRxPowerDbm)} dBm`}</td>{raytraceResult.rsrpEquivalentModel && <><td className="p-2 font-mono">{row.rsrpEquivalentDbm == null ? '—' : `${fmt(row.rsrpEquivalentDbm)} dBm`}</td><td className="p-2 font-mono">{row.rsrpEquivalentErrorDb == null ? '—' : `${row.rsrpEquivalentErrorDb > 0 ? '+' : ''}${fmt(row.rsrpEquivalentErrorDb)} dB`}</td></>}<td className="p-2 font-mono">{row.simulatedChannelGainDb == null ? '—' : `${fmt(row.simulatedChannelGainDb)} dB`}</td><td className="p-2">{row.numPaths ? row.losStatus : 'No path'}</td><td className="p-2 font-mono">{row.numPaths}</td><td className="p-2 font-mono">{fmt(row.rmsDelaySpreadNs, 1)} ns</td><td className="p-2 font-mono">{fmt(row.latitude, 6)}</td><td className="p-2 font-mono">{fmt(row.longitude, 6)}</td></tr>)}</tbody></table></div>
                 <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex flex-col gap-1"><strong>Radiometric / model limitations</strong>{raytraceResult.warnings.map((warning, i) => <p key={i}>• {warning}</p>)}</div>
               </>}
             </section>}

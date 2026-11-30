@@ -28,6 +28,10 @@ class BuildingFootprint(BaseModel):
     material: str = "itu_concrete"
     type: str = ""
     levels: Optional[float] = None
+    # Provenance recorded by the OSM parser (frontend); optional for older scenes.
+    heightSource: Optional[Literal["osm_height", "osm_levels", "type_estimate"]] = None
+    materialSource: Optional[Literal["osm_tag", "type_estimate"]] = None
+    estimatedBaseHeight: Optional[float] = None
     # `points` (lat/lon) is sent by the frontend but unused by the solver.
     points: Optional[list] = None
 
@@ -153,6 +157,8 @@ class RadioMapCell(BaseModel):
     topInterfererPowerDbm: Optional[float] = None
     topInterferenceSharePercent: Optional[float] = None
     metricValue: Optional[float] = None
+    # True/False when building-interior classification was requested, else None.
+    insideBuilding: Optional[bool] = None
 
 
 class CoverageStats(BaseModel):
@@ -191,6 +197,11 @@ class CoverageStats(BaseModel):
     overlapRssThresholdDbm: float = -100.0
     overlapPercent: float = 0.0
     meanCompetingSectors: float = 0.0
+    # "full_grid": every map cell; "outdoor_only": cells inside building
+    # footprints are excluded from all statistics (see excludedIndoorCells).
+    areaScope: Literal["full_grid", "outdoor_only"] = "full_grid"
+    totalGridCells: Optional[int] = None
+    excludedIndoorCells: int = 0
 
 
 class TransmitterRadioStats(BaseModel):
@@ -375,6 +386,9 @@ class RadioMapRequest(BaseModel):
     coverageThresholdDb: Optional[float] = None  # selected metric threshold
     rssCoverageThresholdDb: float = -100.0
     sinrCoverageThresholdDb: float = 0.0
+    # Outdoor coverage studies exclude cells whose centre is inside a building
+    # footprint; when True, coverage statistics use outdoor cells only.
+    excludeBuildingInteriors: bool = False
     # Research/reproducibility controls passed directly to RadioMapSolver.
     samplesPerTx: int = Field(default=1_000_000, ge=1_000, le=10_000_000)
     seed: int = Field(default=42, ge=0, le=2_147_483_647)
@@ -1069,6 +1083,38 @@ class MeasurementRayTraceRequest(BaseModel):
     rxHeightM: float = Field(default=1.5, ge=0.2, le=10.0)
     sampleCount: int = Field(default=25, ge=1, le=100)
     rxArraySize: Tuple[int, int] = (1, 1)
+    # Optional, explicit radiometric model that converts Sionna total received
+    # power into an RSRP-equivalent (per resource element) so residuals against
+    # modem RSRP can be computed. Without it, no residuals are produced.
+    rsrpModel: Optional["RsrpEquivalentModel"] = None
+
+
+class RsrpEquivalentModel(BaseModel):
+    """Explicit, recorded assumptions for an RSRP-equivalent of RT power.
+
+    RSRP is the average power of one reference-signal resource element (TS
+    38.215 / 36.214). If the configured TX power is the total power over the
+    channel with a flat power spectral density, each RE carries
+    1 / (12 · N_PRB) of it, so RSRP_eq = P_rx,total − 10·log10(12·N_PRB)
+    + G_UE − L_UE. If the TX power is already defined per RE (EPRE), no
+    bandwidth term applies.
+    """
+    txPowerReference: Literal["total_channel_power", "per_resource_element"] = "total_channel_power"
+    resourceGrid: Literal["nr_fr1", "lte"] = "nr_fr1"
+    channelBandwidthMhz: Optional[float] = Field(default=None, gt=0.0, le=400.0)
+    subcarrierSpacingKhz: Literal[15, 30, 60] = 30
+    numPrb: Optional[int] = Field(default=None, ge=1, le=275)
+    ueAntennaGainDbi: float = Field(default=0.0, ge=-20.0, le=20.0)
+    ueLossDb: float = Field(default=0.0, ge=0.0, le=40.0)
+
+    @model_validator(mode="after")
+    def _bandwidth_or_prb(self) -> "RsrpEquivalentModel":
+        if self.txPowerReference == "total_channel_power" and self.numPrb is None and self.channelBandwidthMhz is None:
+            raise ValueError("Provide channelBandwidthMhz or numPrb to convert total channel power to per-RE power")
+        return self
+
+
+MeasurementRayTraceRequest.model_rebuild()
 
 
 # ── Persistent experiment history and configuration presets ────────────────

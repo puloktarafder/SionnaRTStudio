@@ -26,3 +26,7 @@ pyproj>=3.6,<4
 
 # Mitsuba XML bitmap textures in scene-import previews.
 Pillow>=9.0
+
+# Offline OSM import (/api/osm/import-file): reads .osm.pbf / .osm XML extracts
+# (e.g. Geofabrik, BBBike) so whole-city scenes do not depend on public Overpass.
+osmium==4.3.2

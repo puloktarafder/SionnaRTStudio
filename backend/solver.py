@@ -11,9 +11,14 @@ ENU-to-Three.js axis permutation/sign change (no geodetic reprojection).
 
 from __future__ import annotations
 
+import base64
+import io
+import json
 import logging
 import math
+import re
 import uuid
+import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -36,6 +41,7 @@ from .models import (
 )
 from .scene_build import build_scene
 from .radio_analysis import (
+    building_interior_mask,
     compute_radio_map_analytics,
     compute_sector_analysis,
     compute_dominant_interferer_matrix,
@@ -1220,12 +1226,307 @@ _RADIO_MAP_CACHE: OrderedDict[str, dict] = OrderedDict()
 _RADIO_MAP_CACHE_BYTES = 0
 _RADIO_MAP_CACHE_LIMIT = 256 * 1024 * 1024
 _RADIO_MAP_CACHE_MAX_ITEMS = 3
+_RADIO_MAP_FIGURE_ASSET_LIMIT = 48 * 1024 * 1024
+
+
+def _figure_to_png_asset(
+    figure,
+    *,
+    name: str,
+    source: str,
+    api_method: str,
+    arguments: dict | None = None,
+    note: str | None = None,
+) -> dict | None:
+    """Serialize a Matplotlib Figure as an opaque PNG without changing its plot.
+
+    For Sionna-native plots, the Figure itself is returned by the Sionna RT API.
+    The only operation performed here is saving that original Figure to PNG.
+    """
+    if figure is None or not callable(getattr(figure, "savefig", None)):
+        return None
+    buffer = io.BytesIO()
+    try:
+        # Do not re-create, re-style, or re-render chart data. Export the Figure
+        # returned by Sionna RT with an opaque white canvas for normal viewing.
+        try:
+            figure.set_facecolor("white")
+        except Exception:
+            pass
+        for axis in getattr(figure, "axes", []):
+            try:
+                axis.set_facecolor("white")
+            except Exception:
+                pass
+        figure.savefig(
+            buffer,
+            format="png",
+            dpi=180,
+            bbox_inches="tight",
+            facecolor="white",
+            edgecolor="white",
+            transparent=False,
+        )
+        payload = buffer.getvalue()
+        if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Matplotlib did not produce a valid PNG payload")
+        asset = {
+            "name": name,
+            "mediaType": "image/png",
+            "source": source,
+            "apiMethod": api_method,
+            "arguments": arguments or {},
+            "data": payload,
+        }
+        if note:
+            asset["note"] = note
+        return asset
+    except Exception:
+        logger.exception("Unable to serialize research figure %s", name)
+        return None
+    finally:
+        buffer.close()
+        try:
+            import matplotlib.pyplot as plt
+            plt.close(figure)
+        except Exception:
+            try:
+                figure.clear()
+            except Exception:
+                pass
+
+
+def _native_radio_map_figure_assets(radio_map) -> list[dict]:
+    """Capture figures returned by the Sionna RT 2.0.1 RadioMap API.
+
+    RadioMap.show(), show_association(), and cdf() each return a Matplotlib
+    Figure. We preserve those Figure objects; this function does not recreate
+    the radio-map/CDF presentation from exported arrays.
+    """
+    assets: list[dict] = []
+    metrics = ("path_gain", "rss", "sinr")
+    for metric in metrics:
+        try:
+            figure = radio_map.show(metric=metric, tx=None, show_tx=True, show_rx=False)
+            asset = _figure_to_png_asset(
+                figure,
+                name=f"radio_map_{metric}_all_tx_max.png",
+                source="sionna-rt-native",
+                api_method="RadioMap.show",
+                arguments={"metric": metric, "tx": None, "show_tx": True, "show_rx": False},
+            )
+            if asset:
+                assets.append(asset)
+        except Exception:
+            logger.exception("Sionna RadioMap.show failed for metric=%s", metric)
+
+        try:
+            figure = radio_map.show_association(metric=metric, show_tx=True, show_rx=False)
+            asset = _figure_to_png_asset(
+                figure,
+                name=f"tx_association_{metric}.png",
+                source="sionna-rt-native",
+                api_method="RadioMap.show_association",
+                arguments={"metric": metric, "show_tx": True, "show_rx": False},
+            )
+            if asset:
+                assets.append(asset)
+        except Exception:
+            logger.exception("Sionna RadioMap.show_association failed for metric=%s", metric)
+
+        try:
+            result = radio_map.cdf(metric=metric, tx=None, bins=200)
+            figure = result[0] if isinstance(result, (tuple, list)) else result
+            asset = _figure_to_png_asset(
+                figure,
+                name=f"radio_map_cdf_{metric}_all_tx_max.png",
+                source="sionna-rt-native",
+                api_method="RadioMap.cdf",
+                arguments={"metric": metric, "tx": None, "bins": 200},
+            )
+            if asset:
+                assets.append(asset)
+        except Exception:
+            logger.exception("Sionna RadioMap.cdf failed for metric=%s", metric)
+
+    # In multi-sector scenes, keep per-transmitter native heatmaps as well as
+    # the aggregate max-over-TX map. Bound this to avoid a very large bundle in
+    # city-scale inventories; association and CDF plots above always remain.
+    num_tx = int(getattr(radio_map, "num_tx", 0) or 0)
+    per_tx_limit = min(num_tx, 8)
+    for tx_index in range(per_tx_limit):
+        for metric in metrics:
+            try:
+                figure = radio_map.show(metric=metric, tx=tx_index, show_tx=True, show_rx=False)
+                asset = _figure_to_png_asset(
+                    figure,
+                    name=f"radio_map_{metric}_tx_{tx_index:02d}.png",
+                    source="sionna-rt-native",
+                    api_method="RadioMap.show",
+                    arguments={"metric": metric, "tx": tx_index, "show_tx": True, "show_rx": False},
+                )
+                if asset:
+                    assets.append(asset)
+            except Exception:
+                logger.exception(
+                    "Sionna per-TX RadioMap.show failed for metric=%s tx=%s",
+                    metric, tx_index,
+                )
+            try:
+                result = radio_map.cdf(metric=metric, tx=tx_index, bins=200)
+                figure = result[0] if isinstance(result, (tuple, list)) else result
+                asset = _figure_to_png_asset(
+                    figure,
+                    name=f"radio_map_cdf_{metric}_tx_{tx_index:02d}.png",
+                    source="sionna-rt-native",
+                    api_method="RadioMap.cdf",
+                    arguments={"metric": metric, "tx": tx_index, "bins": 200},
+                )
+                if asset:
+                    assets.append(asset)
+            except Exception:
+                logger.exception(
+                    "Sionna per-TX RadioMap.cdf failed for metric=%s tx=%s",
+                    metric, tx_index,
+                )
+    if num_tx > per_tx_limit:
+        assets.append({
+            "name": "PLOT_EXPORT_LIMIT.txt",
+            "mediaType": "text/plain",
+            "source": "sionna-rt-studio",
+            "apiMethod": "RadioMap.show",
+            "arguments": {"perTransmitterHeatmapLimit": per_tx_limit},
+            "data": (
+                f"Per-transmitter heatmaps and CDFs were limited to the first {per_tx_limit} of {num_tx} transmitters "
+                "to keep experiment bundles bounded. Aggregate heatmaps, association maps, and CDFs are included.\n"
+            ).encode("utf-8"),
+        })
+    return assets
+
+
+def _channel_figure_assets(
+    taps: list[dict],
+    cfr: dict,
+    *,
+    cell_index: int,
+    tx_index: int,
+    tx_name: str | None,
+    tx_power_dbm: float,
+    role: str | None,
+) -> list[dict]:
+    """Render readable CIR/CFR plots from native Sionna Paths.cir/cfr outputs.
+
+    Sionna RT 2.0.1 exposes Paths.cir() and Paths.cfr() as numeric channel
+    responses, not native plot_cir/plot_cfr methods. These plots therefore use
+    Matplotlib on the exact arrays returned by those Sionna APIs.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg", force=False)
+        import matplotlib.pyplot as plt
+    except Exception:
+        logger.exception("Matplotlib is unavailable; skipping CIR/CFR figure exports")
+        return []
+
+    safe_tx = re.sub(r"[^A-Za-z0-9_-]+", "_", str(tx_name or f"tx_{tx_index}"))[:36].strip("_") or f"tx_{tx_index}"
+    stem = f"cell_{int(cell_index):05d}_tx_{int(tx_index):02d}_{safe_tx}"
+    title_suffix = f"Cell {cell_index} · TX {tx_name or tx_index}"
+    if role:
+        title_suffix += f" · {role}"
+    assets: list[dict] = []
+
+    valid_taps = [
+        tap for tap in taps
+        if tap.get("delayNs") is not None and tap.get("receivedPowerDbm") is not None
+        and math.isfinite(float(tap["delayNs"])) and math.isfinite(float(tap["receivedPowerDbm"]))
+    ]
+    if valid_taps:
+        ordered = sorted(valid_taps, key=lambda tap: float(tap["delayNs"]))
+        delays = np.asarray([float(tap["delayNs"]) for tap in ordered], dtype=float)
+        # Recover the unitless channel-coefficient magnitude from the already
+        # derived received tap power. The relation is exact for the current
+        # unit-norm uniform Tx precoder and receive-port power aggregation.
+        tap_gain = np.power(10.0, (
+            np.asarray([float(tap["receivedPowerDbm"]) for tap in ordered], dtype=float)
+            - float(tx_power_dbm)
+        ) / 10.0)
+        coefficient_magnitude = np.sqrt(np.maximum(tap_gain, 0.0))
+        phases = [tap.get("phaseDeg") for tap in ordered]
+        has_phase = all(value is not None and math.isfinite(float(value)) for value in phases)
+        if has_phase:
+            fig, (ax_mag, ax_phase) = plt.subplots(2, 1, figsize=(9.0, 7.0), sharex=True, constrained_layout=True)
+        else:
+            fig, ax_mag = plt.subplots(figsize=(9.0, 5.2), constrained_layout=True)
+            ax_phase = None
+        markerline, stemlines, baseline = ax_mag.stem(delays, coefficient_magnitude)
+        markerline.set_markersize(5)
+        stemlines.set_linewidth(1.5)
+        baseline.set_linewidth(0.8)
+        ax_mag.set_title(f"Channel impulse response — {title_suffix}")
+        ax_mag.set_ylabel("Coefficient magnitude |aᵦ| [linear]")
+        ax_mag.grid(True, which="both", alpha=0.3)
+        if ax_phase is not None:
+            ax_phase.stem(delays, np.asarray([float(value) for value in phases], dtype=float))
+            ax_phase.set_ylabel("Phase [deg]")
+            ax_phase.grid(True, which="both", alpha=0.3)
+        (ax_phase if ax_phase is not None else ax_mag).set_xlabel("Excess path delay [ns]")
+        fig_asset = _figure_to_png_asset(
+            fig,
+            name=f"channel_cir_{stem}.png",
+            source="sionna-rt-derived",
+            api_method="Paths.cir",
+            arguments={"cellIndex": int(cell_index), "txIndex": int(tx_index), "role": role},
+            note=("Rendered from native Paths.cir() coefficients/delays. Magnitude is the square root of the "
+                  "unit-norm uniform Tx-precoded path power summed over physical Rx ports; phase is shown only "
+                  "when a single Rx port defines one scalar phase. Sionna RT 2.0.1 does not expose a built-in CIR plot method."),
+        )
+        if fig_asset:
+            assets.append(fig_asset)
+
+    frequencies = np.asarray(cfr.get("frequencyOffsetHz") or [], dtype=float)
+    magnitude = np.asarray([
+        np.nan if value is None else float(value)
+        for value in (cfr.get("magnitudeDb") or [])
+    ], dtype=float)
+    phase_values = cfr.get("phaseDeg")
+    if frequencies.size and magnitude.size == frequencies.size and np.isfinite(magnitude).any():
+        phase = None
+        if phase_values is not None and len(phase_values) == frequencies.size:
+            phase = np.asarray([np.nan if value is None else float(value) for value in phase_values], dtype=float)
+        if phase is not None and np.isfinite(phase).any():
+            fig, (ax_mag, ax_phase) = plt.subplots(2, 1, figsize=(9.0, 7.0), sharex=True, constrained_layout=True)
+        else:
+            fig, ax_mag = plt.subplots(1, 1, figsize=(9.0, 5.2), constrained_layout=True)
+            ax_phase = None
+        x_mhz = frequencies / 1e6
+        ax_mag.plot(x_mhz, magnitude, linewidth=1.6)
+        ax_mag.set_title(f"Channel frequency response — {title_suffix}")
+        ax_mag.set_ylabel("Magnitude [dB]")
+        ax_mag.grid(True, which="both", alpha=0.3)
+        if ax_phase is not None and phase is not None:
+            ax_phase.plot(x_mhz, phase, linewidth=1.3)
+            ax_phase.set_ylabel("Phase [deg]")
+            ax_phase.grid(True, which="both", alpha=0.3)
+        (ax_phase if ax_phase is not None else ax_mag).set_xlabel("Frequency offset [MHz]")
+        fig_asset = _figure_to_png_asset(
+            fig,
+            name=f"channel_cfr_{stem}.png",
+            source="sionna-rt-derived",
+            api_method="Paths.cfr",
+            arguments={"cellIndex": int(cell_index), "txIndex": int(tx_index), "role": role},
+            note=("Rendered from native Paths.cfr() values on the requested subcarrier grid. Magnitude is the "
+                  "receive-port power sum; phase is included only for a single Rx port. This is not a "
+                  "Sionna RT built-in plotting method."),
+        )
+        if fig_asset:
+            assets.append(fig_asset)
+    return assets
 
 
 def _cache_radio_map(
     centers, path_gain, rss, sinr, tx_metadata, grid_size,
     noise_power_dbm=None, best_rss_tx=None, best_sinr_tx=None,
-    best_path_gain_tx=None, map_id=None, scene_context=None,
+    best_path_gain_tx=None, map_id=None, scene_context=None, figure_assets=None,
 ):
     global _RADIO_MAP_CACHE_BYTES
     arrays = {
@@ -1240,10 +1541,19 @@ def _cache_radio_map(
         arrays["bestSinrTx"] = np.asarray(best_sinr_tx, dtype=np.int32)
     if best_path_gain_tx is not None:
         arrays["bestPathGainTx"] = np.asarray(best_path_gain_tx, dtype=np.int32)
-    nbytes = sum(a.nbytes for a in arrays.values())
-    if nbytes > _RADIO_MAP_CACHE_LIMIT:
-        logger.debug("Skipping per-TX radio-map cache: %s bytes exceeds the %s-byte limit", nbytes, _RADIO_MAP_CACHE_LIMIT)
+    numeric_nbytes = sum(a.nbytes for a in arrays.values())
+    if numeric_nbytes > _RADIO_MAP_CACHE_LIMIT:
+        logger.debug("Skipping per-TX radio-map cache: %s bytes exceeds the %s-byte limit", numeric_nbytes, _RADIO_MAP_CACHE_LIMIT)
         return None
+    kept_figures = list(figure_assets or [])
+    figure_nbytes = sum(len(asset.get("data", b"")) for asset in kept_figures)
+    # The numeric cache always takes priority. Native figures are optional and
+    # must never cause a valid numeric radio-map result to be discarded.
+    if figure_nbytes > _RADIO_MAP_FIGURE_ASSET_LIMIT or numeric_nbytes + figure_nbytes > _RADIO_MAP_CACHE_LIMIT:
+        logger.warning("Omitting native radio-map figures from cache because the figure payload exceeds the cache budget")
+        kept_figures = []
+        figure_nbytes = 0
+    nbytes = numeric_nbytes + figure_nbytes
     key = map_id or uuid.uuid4().hex
     while _RADIO_MAP_CACHE and (
         len(_RADIO_MAP_CACHE) >= _RADIO_MAP_CACHE_MAX_ITEMS
@@ -1257,10 +1567,122 @@ def _cache_radio_map(
         "gridSize": float(grid_size),
         "noisePowerW": 10.0 ** ((float(noise_power_dbm) - 30.0) / 10.0) if noise_power_dbm is not None else 0.0,
         "sceneContext": scene_context,
+        "figureAssets": kept_figures,
+        "figureBytes": figure_nbytes,
+        "numericBytes": numeric_nbytes,
         "nbytes": nbytes,
     }
     _RADIO_MAP_CACHE_BYTES += nbytes
     return key
+
+
+def _append_radio_map_figure_assets(map_id: str, figure_assets: list[dict]) -> int:
+    """Replace prior channel plots and attach the latest set without evicting numeric data."""
+    global _RADIO_MAP_CACHE_BYTES
+    cache = _get_cached_radio_map(map_id)
+    previous_assets = list(cache.get("figureAssets", []))
+    # E5/E6 should represent the latest Channel Analysis result, not accumulate
+    # stale CIR/CFR images from previous cell selections. Keep the native
+    # RadioMapSolver plots and replace only the Paths-derived plot group.
+    base_assets = [
+        asset for asset in previous_assets
+        if asset.get("source") != "sionna-rt-derived"
+        and asset.get("name") != "CHANNEL_PLOT_EXPORT_LIMIT.txt"
+    ]
+    by_name = {asset["name"]: asset for asset in base_assets}
+    for asset in figure_assets:
+        by_name[asset["name"]] = asset
+    merged = list(by_name.values())
+    figure_bytes = sum(len(asset.get("data", b"")) for asset in merged)
+
+    # Production cache entries are byte-accounted. A few tests and supported
+    # extension points provide lightweight cache-like mappings; in that case
+    # attach assets without mutating global cache accounting.
+    has_byte_accounting = "numericBytes" in cache and "nbytes" in cache
+    numeric_bytes = int(cache.get("numericBytes", 0))
+    if not has_byte_accounting:
+        numeric_bytes = sum(
+            int(np.asarray(cache[key]).nbytes)
+            for key in ("centers", "pathGain", "rss", "sinr")
+            if key in cache and cache[key] is not None
+        )
+
+    new_total = numeric_bytes + figure_bytes
+    if figure_bytes > _RADIO_MAP_FIGURE_ASSET_LIMIT or new_total > _RADIO_MAP_CACHE_LIMIT:
+        logger.warning("Skipping latest channel figures to preserve native radio-map and numeric cache assets")
+        merged = base_assets
+        figure_bytes = sum(len(asset.get("data", b"")) for asset in merged)
+        new_total = numeric_bytes + figure_bytes
+
+    if has_byte_accounting:
+        old_total = int(cache["nbytes"])
+        if _RADIO_MAP_CACHE_BYTES - old_total + new_total > _RADIO_MAP_CACHE_LIMIT:
+            # If new CIR/CFR plots do not fit the shared budget, still commit
+            # the base native RadioMap figures to clear stale channel images.
+            merged = base_assets
+            figure_bytes = sum(len(asset.get("data", b"")) for asset in merged)
+            new_total = numeric_bytes + figure_bytes
+            if _RADIO_MAP_CACHE_BYTES - old_total + new_total > _RADIO_MAP_CACHE_LIMIT:
+                logger.warning("Skipping appended figures because the shared radio-map cache is full")
+                return 0
+        cache["nbytes"] = new_total
+        _RADIO_MAP_CACHE_BYTES += new_total - old_total
+        if map_id in _RADIO_MAP_CACHE:
+            _RADIO_MAP_CACHE.move_to_end(map_id)
+
+    cache["figureAssets"] = merged
+    cache["figureBytes"] = figure_bytes
+    return len(figure_assets) if len(merged) > len(base_assets) else 0
+
+
+def get_radio_map_figure_assets(map_id: str) -> dict:
+    """Return backend-generated radio-map/channel PNGs for E5/E6 exports."""
+    cache = _get_cached_radio_map(map_id)
+    assets = []
+    for asset in cache.get("figureAssets", []):
+        item = {key: value for key, value in asset.items() if key != "data"}
+        item["dataBase64"] = base64.b64encode(asset.get("data", b"")).decode("ascii")
+        assets.append(item)
+    return {
+        "schemaVersion": 1,
+        "mapId": map_id,
+        "figureCount": len(assets),
+        "figures": assets,
+    }
+
+
+def export_radio_map_figures_zip(map_id: str) -> bytes:
+    """Build an archive of native Sionna RT and Paths-derived figure assets."""
+    cache = _get_cached_radio_map(map_id)
+    figures = cache.get("figureAssets", [])
+    if not figures:
+        raise ValueError("No backend Sionna RT figures are cached for this radio map. Recompute the radio map and run Channel Analysis for CIR/CFR figures.")
+    version = "unknown"
+    try:
+        import importlib.metadata
+        version = importlib.metadata.version("sionna-rt")
+    except Exception:
+        pass
+    manifest = {
+        "schemaVersion": 1,
+        "application": "SionnaRTStudio",
+        "mapId": map_id,
+        "sionnaRtVersion": version,
+        "imagePolicy": "Backend Matplotlib PNGs only; no frontend DOM/SVG/canvas screenshots.",
+        "figures": [
+            {key: value for key, value in asset.items() if key != "data"}
+            for asset in figures
+        ],
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        archive.writestr("figure_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        for asset in figures:
+            name = str(asset.get("name", "figure.png")).replace("\\", "/").lstrip("/")
+            if ".." in name.split("/"):
+                continue
+            archive.writestr(f"figures/{name}", asset.get("data", b""))
+    return buffer.getvalue()
 
 
 def get_radio_map_tx_data(map_id: str, tx_index: int) -> dict:
@@ -1342,6 +1764,9 @@ def get_radio_map_sample_cells(
 
 
 MAX_CHANNEL_ANALYSIS_PAIRS = 96
+# Matplotlib figures are materially larger/slower than numeric channel arrays.
+# Keep image generation bounded while preserving all selected numeric links.
+MAX_CHANNEL_FIGURE_PAIRS = 32
 MAX_CHANNEL_ANALYSIS_CFR_COMPLEX_SAMPLES = 8_388_608
 
 
@@ -1632,6 +2057,9 @@ def solve_radio_map_channel_analysis(
                 scene.rx_array = previous_rx_array
 
     locations: list[dict] = []
+    channel_figure_assets: list[dict] = []
+    channel_figure_pairs = 0
+    skipped_channel_figure_pairs = 0
     tx_local_by_original = {original: local for local, original in enumerate(tx_indices)}
     for rx_index, cell_index in enumerate(cell_indices):
         roles = roles_by_cell[cell_index]
@@ -1647,6 +2075,27 @@ def solve_radio_map_channel_analysis(
                 float(txs[original_tx_index].powerDbm), n_rx_ant, n_tx_ant,
                 int(req.pathsToReturn),
             )
+            if channel_figure_pairs < MAX_CHANNEL_FIGURE_PAIRS:
+                try:
+                    channel_figure_assets.extend(_channel_figure_assets(
+                        taps,
+                        cfr,
+                        cell_index=cell_index,
+                        tx_index=original_tx_index,
+                        tx_name=txs[original_tx_index].name,
+                        tx_power_dbm=float(txs[original_tx_index].powerDbm),
+                        role=role,
+                    ))
+                except Exception:
+                    # Figure generation is an optional side product. It must
+                    # never invalidate the numerical channel-analysis result.
+                    logger.exception(
+                        "Unable to render CIR/CFR figures for cell=%s tx=%s; keeping numerical results",
+                        cell_index, original_tx_index,
+                    )
+                channel_figure_pairs += 1
+            else:
+                skipped_channel_figure_pairs += 1
             links.append({
                 "txIndex": int(original_tx_index),
                 "txId": txs[original_tx_index].id,
@@ -1679,6 +2128,25 @@ def solve_radio_map_channel_analysis(
             },
             "links": links,
         })
+
+    if skipped_channel_figure_pairs:
+        channel_figure_assets.append({
+            "name": "CHANNEL_PLOT_EXPORT_LIMIT.txt",
+            "mediaType": "text/plain",
+            "source": "sionna-rt-studio",
+            "apiMethod": "Paths.cir / Paths.cfr",
+            "arguments": {"figurePairLimit": MAX_CHANNEL_FIGURE_PAIRS},
+            "data": (
+                f"CIR/CFR plots were generated for the first {MAX_CHANNEL_FIGURE_PAIRS} channel links; "
+                f"{skipped_channel_figure_pairs} additional links remain available in the numerical channel JSON/NPZ exports.\n"
+            ).encode("utf-8"),
+        })
+    try:
+        _append_radio_map_figure_assets(map_id, channel_figure_assets)
+    except Exception:
+        # Preserve the successfully-computed and serialized numeric results
+        # even if the optional image cache is unavailable.
+        logger.exception("Unable to attach CIR/CFR figure assets; keeping numerical channel results")
 
     return {
         "mapId": map_id,
@@ -1889,6 +2357,13 @@ def solve_radiomap(
     )
     logger.debug("RadioMapSolver returned in %.2f seconds", time.perf_counter() - solver_started)
 
+    # Ask Sionna RT itself to create its native radio-map, TX association and
+    # CDF figures. These are the original Figures returned by the solver's
+    # RadioMap object, not frontend screenshots or plots reconstructed from
+    # exported cell data.
+    native_figure_assets = _native_radio_map_figure_assets(rm)
+    logger.debug("Captured %s native Sionna RT radio-map figures", len(native_figure_assets))
+
     transfer_started = time.perf_counter()
     centers = np.asarray(to_numpy(rm.cell_centers), dtype=float).reshape(-1, 3)
     n_cells = centers.shape[0]
@@ -1915,10 +2390,7 @@ def solve_radiomap(
         }
         for t in txs
     ]
-    analytics = compute_radio_map_analytics(
-        path_gain_w=path_gain,
-        rss_w=rss,
-        sinr_linear=sinr,
+    analytics_kwargs = dict(
         tx_metadata=metadata,
         bandwidth_hz=float(req.bandwidthHz),
         temperature_k=noise_temperature_k,
@@ -1928,6 +2400,35 @@ def solve_radiomap(
         rss_threshold_dbm=float(req.rssCoverageThresholdDb),
         sinr_threshold_db=float(req.sinrCoverageThresholdDb),
     )
+    analytics = compute_radio_map_analytics(
+        path_gain_w=path_gain, rss_w=rss, sinr_linear=sinr, **analytics_kwargs,
+    )
+
+    # Optional outdoor-only statistics. Per-cell arrays stay complete (every
+    # cell is still returned, flagged insideBuilding); only the aggregate
+    # statistics are recomputed over cells outside building footprints.
+    is_indoor_scene = bool(scene_context_extra and scene_context_extra.get("sceneType") == "indoor")
+    inside_mask: np.ndarray | None = None
+    if getattr(req, "excludeBuildingInteriors", False) and not is_indoor_scene:
+        footprints = [
+            [(float(p.x), float(p.y)) for p in b.enuPoints]
+            for b in req.buildings
+            if b.category == "building" and len(b.enuPoints) >= 3 and float(b.height) > float(grid_height_z)
+        ]
+        inside_mask = building_interior_mask(centers[:, :2], footprints)
+        outdoor = ~inside_mask
+        if outdoor.any():
+            if inside_mask.any():
+                outdoor_analytics = compute_radio_map_analytics(
+                    path_gain_w=path_gain[:, outdoor], rss_w=rss[:, outdoor], sinr_linear=sinr[:, outdoor],
+                    **analytics_kwargs,
+                )
+                for key in ("stats", "txStats", "siteStats"):
+                    analytics[key] = outdoor_analytics[key]
+            analytics["stats"]["areaScope"] = "outdoor_only"
+            analytics["stats"]["totalGridCells"] = int(n_cells)
+            analytics["stats"]["excludedIndoorCells"] = int(inside_mask.sum())
+        logger.debug("Building-interior mask: %s of %s cells inside footprints", int(inside_mask.sum()), n_cells)
     map_id = _cache_radio_map(
         centers, path_gain, rss, sinr, metadata, cell,
         noise_power_dbm=analytics["noisePowerDbm"],
@@ -1943,6 +2444,7 @@ def solve_radiomap(
             "materials": req.materials,
             **(scene_context_extra or {}),
         },
+        figure_assets=native_figure_assets,
     )
 
     cells: list[RadioMapCell] = []
@@ -1969,9 +2471,11 @@ def solve_radiomap(
             topInterfererPowerDbm=_finite_float(analytics["topInterfererPowerDbm"][k]),
             topInterferenceSharePercent=_finite_float(analytics["topInterferenceSharePercent"][k]),
             metricValue=_finite_float(analytics["metricValues"][k]),
+            insideBuilding=bool(inside_mask[k]) if inside_mask is not None else None,
         ))
 
     stats_payload = analytics["stats"]
+    association_denominator = max(int(stats_payload.get("count") or n_cells), 1)
     response = RadioMapGrid(
         cells=cells,
         minX=float(minx), maxX=float(maxx), minY=float(miny), maxY=float(maxy),
@@ -1979,9 +2483,9 @@ def solve_radiomap(
         metric=req.metric, unit=METRIC_UNITS[req.metric],
         stats=stats_payload, txStats=analytics["txStats"], siteStats=analytics["siteStats"],
         associationStats={
-            "rss": [{"txIndex": int(x["txIndex"]), "txId": x["txId"], "txName": x["txName"], "cells": int(x["servingCellCount"]), "percentOfAllCells": float(100.0 * x["servingCellCount"] / max(n_cells, 1))} for x in analytics["txStats"]],
-            "sinr": [{"txIndex": int(x["txIndex"]), "txId": x["txId"], "txName": x["txName"], "cells": int(x["sinrAssociationCellCount"]), "percentOfAllCells": float(100.0 * x["sinrAssociationCellCount"] / max(n_cells, 1))} for x in analytics["txStats"]],
-            "pathGain": [{"txIndex": int(x["txIndex"]), "txId": x["txId"], "txName": x["txName"], "cells": int(x["pathGainAssociationCellCount"]), "percentOfAllCells": float(100.0 * x["pathGainAssociationCellCount"] / max(n_cells, 1))} for x in analytics["txStats"]],
+            "rss": [{"txIndex": int(x["txIndex"]), "txId": x["txId"], "txName": x["txName"], "cells": int(x["servingCellCount"]), "percentOfAllCells": float(100.0 * x["servingCellCount"] / association_denominator)} for x in analytics["txStats"]],
+            "sinr": [{"txIndex": int(x["txIndex"]), "txId": x["txId"], "txName": x["txName"], "cells": int(x["sinrAssociationCellCount"]), "percentOfAllCells": float(100.0 * x["sinrAssociationCellCount"] / association_denominator)} for x in analytics["txStats"]],
+            "pathGain": [{"txIndex": int(x["txIndex"]), "txId": x["txId"], "txName": x["txName"], "cells": int(x["pathGainAssociationCellCount"]), "percentOfAllCells": float(100.0 * x["pathGainAssociationCellCount"] / association_denominator)} for x in analytics["txStats"]],
             "unassociatedRssCells": int(np.sum(analytics["bestRssTx"] < 0)),
             "unassociatedSinrCells": int(np.sum(analytics["bestSinrTx"] < 0)),
             "unassociatedPathGainCells": int(np.sum(analytics["bestPathGainTx"] < 0)),

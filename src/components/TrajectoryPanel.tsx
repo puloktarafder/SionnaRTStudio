@@ -11,6 +11,7 @@ import { GeoAnchor, Transmitter, Receiver, MobilityCombineMode, TrajectoryPoint 
 import { HandoverAnalysis, HandoverConfig, MobilityExecution, MobilityStep } from '../api';
 import { enuToLatLon } from '../utils';
 import { DeviceRow } from './DeviceRow';
+import { NumberField } from './NumberField';
 import { Play, Square, Navigation, ArrowLeftRight } from 'lucide-react';
 
 interface TrajectoryPanelProps {
@@ -119,14 +120,14 @@ export function TrajectoryPanel({
   useEffect(() => {
     return () => {
       if (playbackTimerRef.current !== null) {
-        window.clearInterval(playbackTimerRef.current);
+        window.cancelAnimationFrame(playbackTimerRef.current);
       }
     };
   }, []);
 
   const stopMobilityPlayback = () => {
     if (playbackTimerRef.current !== null) {
-      window.clearInterval(playbackTimerRef.current);
+      window.cancelAnimationFrame(playbackTimerRef.current);
       playbackTimerRef.current = null;
     }
     setIsSimulatingMobility(false);
@@ -222,20 +223,31 @@ export function TrajectoryPanel({
 
   const startMobilityPlayback = () => {
     if (playbackTimerRef.current !== null) {
-      window.clearInterval(playbackTimerRef.current);
+      window.cancelAnimationFrame(playbackTimerRef.current);
+      playbackTimerRef.current = null;
     }
 
     const firstIndex = Math.min(playbackStepRef.current, Math.max((mobilityStepsRef.current.length || trajectoryPointsRef.current.length) - 1, 0));
     if (!applyMobilityFrame(firstIndex)) return;
     setIsSimulatingMobility(true);
 
-    const intervalMs = Math.max(40, 3000 / (mobilitySpeedRef.current + 1e-3));
-    playbackTimerRef.current = window.setInterval(() => {
-      const next = playbackStepRef.current + 1;
-      if (!applyMobilityFrame(next)) {
-        applyMobilityFrame(0); // loop the trajectory, like the reference app
+    // Frame-synchronised playback: advance at most one waypoint per displayed
+    // frame. A fixed setInterval kept queueing React/scene updates even when
+    // the viewport could not draw them, which collapsed the frame rate. The
+    // step interval is read live, so speed changes apply without a restart.
+    let lastStepTime = performance.now();
+    const tick = (now: number) => {
+      const intervalMs = Math.max(40, 3000 / (mobilitySpeedRef.current + 1e-3));
+      if (now - lastStepTime >= intervalMs) {
+        lastStepTime = now;
+        const next = playbackStepRef.current + 1;
+        if (!applyMobilityFrame(next)) {
+          applyMobilityFrame(0); // loop the trajectory, like the reference app
+        }
       }
-    }, intervalMs);
+      playbackTimerRef.current = window.requestAnimationFrame(tick);
+    };
+    playbackTimerRef.current = window.requestAnimationFrame(tick);
   };
 
   return (
@@ -333,14 +345,17 @@ export function TrajectoryPanel({
             <ArrowLeftRight className="w-3 h-3 text-[#cc785c]" /> A3 handover · hysteresis + time-to-trigger
           </span>
           <div className="flex justify-between items-center">
-            <span className="text-[11px] font-bold text-slate-600">Hysteresis</span>
-            <span className="text-[12px] font-bold text-slate-700 font-mono">{handoverConfig.hysteresisDb.toFixed(1)} dB</span>
+            <label htmlFor="input-handover-hysteresis" className="text-[11px] font-bold text-slate-600">Hysteresis (dB)</label>
+            <NumberField
+              id="input-handover-hysteresis"
+              value={handoverConfig.hysteresisDb}
+              onChange={(hysteresisDb) => setHandoverConfig({ ...handoverConfig, hysteresisDb })}
+              min={0}
+              max={15}
+              step={0.5}
+              className="text-[13px] py-1 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono w-24 text-right"
+            />
           </div>
-          <input
-            type="range" min="0" max="15" step="0.5" className="accent-[#cc785c]"
-            value={handoverConfig.hysteresisDb}
-            onChange={(e) => setHandoverConfig({ ...handoverConfig, hysteresisDb: parseFloat(e.target.value) })}
-          />
           <div className="flex justify-between items-center">
             <span className="text-[11px] font-bold text-slate-600">Time-to-trigger</span>
             <select
@@ -486,30 +501,32 @@ export function TrajectoryPanel({
                 <span className="text-[11px] font-bold text-slate-600">
                   Way: {mobilityStep + 1} / {mobilitySteps.length || trajectoryPoints.length}
                 </span>
-                <span className="text-[12px] font-bold text-slate-700 font-mono">{mobilitySpeedKmh} km/h</span>
               </div>
-              <input
-                type="range"
-                min="0.1"
-                max="120"
-                step="0.1"
-                className="accent-[#cc785c]"
-                value={mobilitySpeedKmh}
-                onChange={(e) => setMobilitySpeedKmh(Number(e.target.value))}
-              />
               <div className="flex justify-between items-center">
-                <span className="text-[11px] font-bold text-slate-600">RT Sample Interval</span>
-                <span className="text-[12px] font-bold text-slate-700 font-mono">{mobilityIntervalMs} ms</span>
+                <label htmlFor="input-mobility-speed" className="text-[11px] font-bold text-slate-600">Speed (km/h)</label>
+                <NumberField
+                  id="input-mobility-speed"
+                  value={mobilitySpeedKmh}
+                  onChange={setMobilitySpeedKmh}
+                  min={0.1}
+                  max={500}
+                  step={0.1}
+                  className="text-[13px] py-1 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono w-24 text-right"
+                />
               </div>
-              <input
-                type="range"
-                min="25"
-                max="500"
-                step="25"
-                className="accent-[#5f7f5a]"
-                value={mobilityIntervalMs}
-                onChange={(e) => setMobilityIntervalMs(parseInt(e.target.value, 10))}
-              />
+              <div className="flex justify-between items-center">
+                <label htmlFor="input-mobility-interval" className="text-[11px] font-bold text-slate-600">RT Sample Interval (ms)</label>
+                <NumberField
+                  id="input-mobility-interval"
+                  value={mobilityIntervalMs}
+                  onChange={setMobilityIntervalMs}
+                  integer
+                  min={1}
+                  max={60000}
+                  step={25}
+                  className="text-[13px] py-1 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono w-24 text-right"
+                />
+              </div>
             </div>
           </div>
 

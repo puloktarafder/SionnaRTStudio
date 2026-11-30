@@ -52,7 +52,7 @@ const checks = [
   ['indoor floor clicks add waypoints at the configurable RX height', three.includes("classifyIndoorSurface(normal) === 'floor'") && three.includes("coordinateFrame: 'indoor_scene_local'") && three.includes('current.indoorMobilityReceiverHeight') && panel.includes('slider-indoor-rx-height')],
   ['height changes move existing waypoints and invalidate stale mobility results', app.includes('point.enu.z + delta') && app.includes('setMobilitySteps([])') && panel.includes('onIndoorReceiverHeightChange?.(Number(event.target.value))')],
   ['indoor playback has a separate moving RX marker', three.includes('indoor-mobility-rx-playback-marker')],
-  ['shared indoor/outdoor trajectory speed supports 0.1 km/h with matching sampling precision', panel.includes('min="0.1"') && panel.includes('step="0.1"') && panel.includes('Number(e.target.value)') && app.includes('Math.max(speedKmh / 3.6, 1e-3)') && app.includes('Math.max(speedMs * (intervalMs / 1000), 1e-4)')],
+  ['shared indoor/outdoor trajectory speed supports 0.1 km/h with matching sampling precision', panel.includes('id="input-mobility-speed"') && panel.includes('min={0.1}') && panel.includes('step={0.1}') && panel.includes('max={500}') && app.includes('Math.max(speedKmh / 3.6, 1e-3)') && app.includes('Math.max(speedMs * (intervalMs / 1000), 1e-4)')],
   ['indoor and outdoor API models accept 0.1 km/h and reject lower values', models.includes('speedKmh: float = Field(default=30.0, ge=0.1, le=500.0)') && models.includes('speedKmh: float = Field(default=3.0, ge=0.1, le=500.0)')],
 ];
 

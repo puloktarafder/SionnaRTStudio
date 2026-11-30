@@ -2,8 +2,9 @@
 
 This stage ray-traces a selected scene TX (downlink) to deterministic,
 spatially-stratified GPS measurement positions. It reports Sionna total
-received power separately from modem SS-RSRP; it deliberately does NOT compute
-RSRP residuals until a reference-signal/antenna/power calibration is defined.
+received power separately from modem SS-RSRP. RSRP residuals are computed only
+when the request carries an explicit RsrpEquivalentModel (see rsrp_model.py),
+whose assumptions are recorded in the result and the configuration fingerprint.
 """
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ import numpy as np
 from .measurement_matching import _profile_key, _row_identity, build_radio_identity_profiles
 from .measurement_validation import get_measurement_dataset, wgs84_to_scene_enu
 from .models import ENUVector
+from .research_extensions import error_statistics
+from .rsrp_model import resolve_rsrp_model, rsrp_equivalent_dbm
 from .scene_build import _geometry_hash, build_scene
 from .solver import (
     _TxSpec,
@@ -193,8 +196,13 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
     # n78 carrier. The scene frequency is explicit in the response.
     measured_frequency = nr_arfcn_to_ghz(profile.get("arfcn"))
     effective_frequency = measured_frequency if measured_frequency is not None else float(req.freqGhz)
+    rsrp_model = resolve_rsrp_model(req.rsrpModel) if getattr(req, "rsrpModel", None) is not None else None
     warnings = [
-        "Sionna reports total received power across resolved propagation paths; modem SS-RSRP is a reference-signal measurement. They are displayed side by side but no residual/RMSE is computed.",
+        (
+            "Sionna reports total received power across resolved propagation paths; modem SS-RSRP is a reference-signal measurement. They are displayed side by side but no residual/RMSE is computed."
+            if rsrp_model is None else
+            "RSRP-equivalent residuals are computed under the explicit model recorded in rsrpEquivalentModel (per-RE conversion, UE gain/losses). They are only as valid as those assumptions; report them together with the model."
+        ),
         "Receiver height is modelled as fixed scene AGL because GPS altitude vertical datum has not been confirmed.",
         "The selected scene TX conducted power, antenna pattern/array and beam azimuth are used as configured. Verify their physical reference and calibration before radiometric comparison.",
         "This is downlink BS→UE ray tracing at measured positions. It does not simulate the Quectel reference-signal estimator or LTE/NR NSA protocol stack.",
@@ -222,6 +230,18 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
         tx_band = int(match.group(1)) if match else None
         if tx_band is not None and tx_band != int(profile["band"]):
             warnings.append(f"Selected TX band {tx.frequencyBand} does not match measured band {profile['band']}.")
+
+    if rsrp_model is not None:
+        if int(req.rxArraySize[0]) * int(req.rxArraySize[1]) > 1:
+            warnings.append(
+                "RX array has more than one port: Sionna power is summed over RX ports (ideal MRC), whereas RSRP is defined at one antenna connector. Expect a positive bias of about 10·log10(N_rx ports) dB."
+            )
+        if req.options.rxPattern != "iso" and float(req.rsrpModel.ueAntennaGainDbi) != 0.0:
+            warnings.append(
+                f"RX element pattern '{req.options.rxPattern}' already applies an antenna gain in Sionna; the additional ueAntennaGainDbi may double-count UE antenna gain."
+            )
+        if profile.get("rat") and str(profile.get("rat")).upper().startswith("LTE") and req.rsrpModel.resourceGrid != "lte":
+            warnings.append("The selected measurement profile is LTE but the RSRP-equivalent uses the NR FR1 resource grid; select the LTE grid.")
 
     buildings = req.buildings
     scene = build_scene(buildings, effective_frequency, req.materials)
@@ -258,6 +278,11 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
     rx_array_size = [int(req.rxArraySize[0]), int(req.rxArraySize[1])]
     material_payload = [m.model_dump() if hasattr(m, "model_dump") else dict(m) for m in req.materials]
     material_counts = dict(sorted(Counter(str(getattr(b, "material", "itu_concrete")) for b in buildings).items()))
+    building_rows = [b for b in buildings if getattr(b, "category", "building") == "building"]
+    height_source_counts = (
+        dict(sorted(Counter(str(getattr(b, "heightSource", None) or "unknown") for b in building_rows).items()))
+        if any(getattr(b, "heightSource", None) for b in building_rows) else None
+    )
     scene_geometry_fingerprint = _geometry_hash(buildings, effective_frequency, req.materials)
     sampled_location_payload = [
         {"lat": round(float(p["latitude"]), 7), "lon": round(float(p["longitude"]), 7), "sourceRows": p["sourceRows"]}
@@ -319,6 +344,8 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
             "geometryFingerprint": scene_geometry_fingerprint,
             "buildingCount": len(buildings),
             "buildingMaterialCounts": material_counts,
+            # Only when the scene carries provenance, so older fingerprints are unchanged.
+            **({"buildingHeightSourceCounts": height_source_counts} if height_source_counts else {}),
             "materialOverrides": material_payload,
             "anchorLatitude": float(req.anchorLatitude),
             "anchorLongitude": float(req.anchorLongitude),
@@ -333,6 +360,9 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
             "strategy": sample["sampleStrategy"],
         },
     }
+    if rsrp_model is not None:
+        # Only present when requested, so fingerprints of earlier runs are unchanged.
+        rf_configuration["rsrpEquivalentModel"] = rsrp_model
     canonical_config = json.dumps(rf_configuration, sort_keys=True, separators=(",", ":"), allow_nan=False)
     configuration_fingerprint = hashlib.sha256(canonical_config.encode("utf-8")).hexdigest()
     config_warnings = []
@@ -358,6 +388,14 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
         config_warnings.append("TX array is 1x1: no multi-element array aperture is represented, even if the element pattern is directional.")
     if rx_array_size == [1, 1]:
         config_warnings.append("RX array is 1x1 isotropic/selected element model; no handset multi-antenna diversity is represented.")
+    if height_source_counts:
+        estimated = height_source_counts.get("type_estimate", 0)
+        share = 100.0 * estimated / max(len(building_rows), 1)
+        if share >= 10.0:
+            config_warnings.append(
+                f"{share:.1f}% of building heights are per-type estimates (no OSM height or levels tag); "
+                "received power is sensitive to them. Report a height-sensitivity analysis (estimated-height scale) with the results."
+            )
     rf_configuration["configurationFingerprint"] = configuration_fingerprint
     rf_configuration["physicalCalibrationStatus"] = "incomplete" if config_warnings else "metadata-complete-not-externally-validated"
     rf_configuration["physicalCalibrationWarnings"] = config_warnings
@@ -384,6 +422,13 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
             "measuredSinrMedianDb": point["sinrDb"],
             "simulatedTotalRxPowerDbm": total_rx,
             "simulatedChannelGainDb": channel_gain,
+            **({
+                "rsrpEquivalentDbm": rsrp_equivalent_dbm(total_rx, rsrp_model),
+                "rsrpEquivalentErrorDb": (
+                    rsrp_equivalent_dbm(total_rx, rsrp_model) - float(point["rsrpDbm"])
+                    if total_rx is not None and point["rsrpDbm"] is not None else None
+                ),
+            } if rsrp_model is not None else {}),
             "losStatus": metrics.losStatus,
             "numPaths": metrics.numPaths,
             "rmsDelaySpreadNs": metrics.rmsDelaySpreadNs,
@@ -395,6 +440,18 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
             "configurationFingerprint": configuration_fingerprint,
         })
 
+    rsrp_statistics = None
+    if rsrp_model is not None:
+        paired = [r for r in results if r.get("rsrpEquivalentDbm") is not None and r["measuredRsrpMedianDbm"] is not None]
+        rsrp_statistics = {
+            **error_statistics(
+                [float(r["measuredRsrpMedianDbm"]) for r in paired],
+                [float(r["rsrpEquivalentDbm"]) for r in paired],
+            ),
+            "residualDefinition": "RSRP-equivalent (simulated) − measured RSRP median, dB",
+            "excludedNoPath": sum(1 for r in results if r.get("rsrpEquivalentDbm") is None),
+            "excludedNoMeasurement": sum(1 for r in results if r.get("rsrpEquivalentDbm") is not None and r["measuredRsrpMedianDbm"] is None),
+        }
     valid_rx = [r["simulatedTotalRxPowerDbm"] for r in results if r["simulatedTotalRxPowerDbm"] is not None]
     gains = [r["simulatedChannelGainDb"] for r in results if r["simulatedChannelGainDb"] is not None]
     check_cancelled()
@@ -440,5 +497,7 @@ def run_measurement_location_raytrace(dataset_id: str, req, cancel_event=None, p
         "medianSimulatedChannelGainDb": _median_or_none(gains),
         "medianMeasuredRsrpDbm": _median_or_none([r["measuredRsrpMedianDbm"] for r in results]),
         "results": results,
+        "rsrpEquivalentModel": rsrp_model,
+        "rsrpEquivalentErrorStatistics": rsrp_statistics,
         "warnings": warnings,
     }

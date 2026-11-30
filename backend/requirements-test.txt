@@ -1,0 +1,4 @@
+# Test-only dependencies for the backend suite.
+# Install after backend/requirements.txt in the project virtual environment.
+pytest>=8.0
+httpx2

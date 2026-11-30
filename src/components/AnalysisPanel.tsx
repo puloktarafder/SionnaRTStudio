@@ -12,6 +12,7 @@ import { calculatePathLoss } from '../utils';
 import { Zap, Activity, Waves, Scaling, AlertCircle, Info, Compass, Gauge, Radio, Square } from 'lucide-react';
 import { NumberField } from './NumberField';
 import { safeCreateExperiment, safeUpdateExperiment, sha256Json, summarizeUnknownExperimentResult } from '../lib/experimentLogging';
+import { createNpz, downloadBlob, downloadCsv, downloadJson } from '../utils/researchExport';
 import {
   solveLinkKpi, LinkKpiResponse,
   checkPhyAvailable, startPhyBerSweep, getPhyBerStatus, cancelPhyBerJob, PhyBerResult,
@@ -30,6 +31,7 @@ interface AnalysisPanelProps {
   solverOptions: SolverOptions;
   materials: MaterialConfig[];
   backendOnline: boolean;
+  onPhyResultChange?: (result: PhyBerResult | null) => void;
 }
 
 const FR1_PRB_TABLE: Record<number, Record<number, number>> = {
@@ -46,7 +48,7 @@ const INTERACTION_COLORS: Record<InteractionKind, string> = {
   other: '#a8a49a',
 };
 
-export function AnalysisPanel({ tx, rx, paths, metrics, freqGhz, radioMap, buildings, maxDepth, solverOptions, materials, backendOnline }: AnalysisPanelProps) {
+export function AnalysisPanel({ tx, rx, paths, metrics, freqGhz, radioMap, buildings, maxDepth, solverOptions, materials, backendOnline, onPhyResultChange }: AnalysisPanelProps) {
   // ── Link-level Shannon KPIs (ray-traced CFR → capacity, on demand) ────────
   const [kpi, setKpi] = useState<LinkKpiResponse | null>(null);
   const [kpiLoading, setKpiLoading] = useState(false);
@@ -59,6 +61,7 @@ export function AnalysisPanel({ tx, rx, paths, metrics, freqGhz, radioMap, build
   // ── PHY BER/BLER sweep (5G NR PUSCH, optional backend package) ───────────
   const [phyAvailable, setPhyAvailable] = useState(false);
   const [phyResult, setPhyResult] = useState<PhyBerResult | null>(null);
+  useEffect(() => { onPhyResultChange?.(phyResult); }, [phyResult, onPhyResultChange]);
   const [phyJobId, setPhyJobId] = useState<string | null>(null);
   const [phyExperimentId, setPhyExperimentId] = useState<string | null>(null);
   const phyExperimentStartedAt = useRef<number>(0);
@@ -1031,6 +1034,11 @@ export function AnalysisPanel({ tx, rx, paths, metrics, freqGhz, radioMap, build
                 <div><div className="text-slate-500">Approx. link-budget Eb/N0</div><strong>{phyResult.linkBudgetEbNoDb?.toFixed(2)} dB</strong></div>
               </div>
             )}
+            <div className="flex flex-wrap gap-2 rounded border border-[#e3e0d6] bg-white p-2">
+              <button type="button" onClick={() => downloadJson({ schema: 'sionna-rt-studio.nr-phy-sweep.v1', exportedAt: new Date().toISOString(), result: phyResult }, 'nr_phy_sweep.json')} className="rounded border border-[#d8d4c8] bg-[#f5f3ec] px-2 py-1.5 text-[10px] font-bold text-slate-700">Export complete PHY JSON</button>
+              <button type="button" onClick={() => downloadCsv(phyResult.points.map((point) => ({ ...point })), 'nr_phy_sweep.csv')} className="rounded border border-[#d8d4c8] bg-[#f5f3ec] px-2 py-1.5 text-[10px] font-bold text-slate-700">Export sweep CSV</button>
+              <button type="button" onClick={() => downloadBlob(createNpz({ ebno_db: { values: phyResult.points.map((point) => point.ebNoDb), shape: [phyResult.points.length] }, link_budget_offset_db: { values: phyResult.points.map((point) => point.linkBudgetOffsetDb ?? Number.NaN), shape: [phyResult.points.length] }, ber: { values: phyResult.points.map((point) => point.ber), shape: [phyResult.points.length] }, bler: { values: phyResult.points.map((point) => point.bler), shape: [phyResult.points.length] }, ber_ci95: { values: phyResult.points.flatMap((point) => [point.berCi95Lower, point.berCi95Upper]), shape: [phyResult.points.length, 2] }, bler_ci95: { values: phyResult.points.flatMap((point) => [point.blerCi95Lower, point.blerCi95Upper]), shape: [phyResult.points.length, 2] }, goodput_mbps: { values: phyResult.points.map((point) => point.goodputMbps), shape: [phyResult.points.length] }, bit_errors: { values: phyResult.points.map((point) => point.bitErrors), shape: [phyResult.points.length], dtype: '<i4' }, bits: { values: phyResult.points.map((point) => point.bits), shape: [phyResult.points.length], dtype: '<i4' }, block_errors: { values: phyResult.points.map((point) => point.blockErrors), shape: [phyResult.points.length], dtype: '<i4' }, blocks: { values: phyResult.points.map((point) => point.blocks), shape: [phyResult.points.length], dtype: '<i4' } }, { schema: 'sionna-rt-studio.nr-phy-npz.v1', sweepAxis: phyResult.sweepAxis, channelMode: phyResult.channelMode, units: { ebno: 'dB', linkBudgetOffset: 'dB', ber: 'ratio', bler: 'ratio', goodput: 'Mbps' }, configuration: { ...phyResult, points: undefined } }), 'nr_phy_sweep.npz')} className="rounded border border-[#d8d4c8] bg-[#f5f3ec] px-2 py-1.5 text-[10px] font-bold text-slate-700">Export numeric NPZ</button>
+            </div>
             {renderBerChart(phyResult)}
             <div className="text-[11px] text-slate-500 font-mono">
               Max excess delay {phyResult.maxExcessDelayNs.toFixed(1)} ns · approximate minimum CP {phyResult.approxMinimumCpNs.toFixed(1)} ns

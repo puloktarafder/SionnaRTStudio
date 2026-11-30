@@ -118,6 +118,37 @@ CIR/CFR analysis and exports.
 (or `npm run setup` / `npm start`). Then open **http://localhost:3000**.
 The header badge shows **RT-CORE ONLINE** when the backend is reachable.
 
+### Local frontend + Google Colab GPU (`studio.sh --colab`)
+
+No NVIDIA GPU on this machine? Run the 3D frontend locally and the Sionna RT
+backend on a Colab GPU, with one command and no notebook:
+
+```bash
+uv tool install google-colab-cli                       # once
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ""       # once, if you have no ed25519/ecdsa key
+./studio.sh --colab                                    # Ctrl+C stops everything, incl. the Colab VM
+```
+
+The launcher allocates a Colab T4 runtime with the official
+[Colab CLI](https://github.com/googlecolab/google-colab-cli), uploads `backend/`,
+installs Sionna RT on the VM, starts uvicorn there, and tunnels it to
+`localhost` over the runtime's single SSH connection. The frontend (Vite) runs
+locally and the browser opens automatically. Only `./setup.sh`'s frontend part
+is needed locally; no local Python venv. Options: `--gpu L4|A100`, `--keep`
+(leave the VM running), `--no-browser`, `--logs`, `--status`, `--stop`.
+
+The app opens in a dedicated Brave/Chrome/Chromium window with its own
+persistent profile (`~/.local/share/sionna-rt-studio/browser-profile`), which the
+launcher closes together with all its helper processes on Ctrl+C or when the
+terminal is closed; your normal browser is not touched (`--system-browser` restores
+the old behaviour). On first use the app's saved project is copied once from your
+normal browser profile (only while that browser is closed).
+
+Data stays on this machine: experiment history and imported scenes are kept in
+`./data` (the same folder `./run.sh` uses; override with `SRTS_LOCAL_DATA_DIR`).
+A new VM is seeded from it before the backend starts, and the VM's state is
+copied back every 60 s (`SRTS_SYNC_INTERVAL`) and when you stop the app.
+
 Environment variables override the defaults:
 
 | Variable | Default | Purpose |
@@ -572,6 +603,43 @@ cover every Tx×Rx pair without padding or replacing any antenna array.
 Coordinates are ENU metres (x=East, y=North, z=Up) with the ground plane at
 z=0, matching the rest of the app. Device heights are roof-aware: a device over
 a building footprint sits on it.
+
+## Importing a downloaded OSM file
+
+For large areas (a whole city), use **Import OSM file** under *Fetch OSM
+Physical Twin* instead of the public Overpass servers. It accepts `.osm.pbf`
+(e.g. Geofabrik or BBBike extracts), `.osm` XML, `.osm.bz2`, `.osm.gz` and saved
+Overpass `.json`. Only the current map selection is imported. The backend
+(`POST /api/osm/import-file`, `backend/osm_file_import.py`, pyosmium) streams
+the upload to disk (2 GB limit, `SRTS_OSM_IMPORT_MAX_BYTES`), selects the same
+feature scope as the Overpass query, and returns an Overpass-shaped payload that
+the shared `parseOsmElements` parser consumes unchanged.
+
+Outdoor solve requests no longer upload the building list every time: the
+frontend registers it once (`POST /api/scenes`) and sends a `sceneId`, which
+`backend/scene_registry.py` resolves before request validation.
+
+## Validation against field measurements
+
+- **RSRP-equivalent model** (Field Validation → *RSRP-equivalent model*): converts
+  Sionna total received power to a per-resource-element RSRP equivalent,
+  `RSRP_eq = P_rx,total − 10·log10(12·N_PRB) + G_UE − L_UE` (N_PRB from TS 38.104
+  NR FR1 or TS 36.101 LTE, or explicit; no bandwidth term when TX power is EPRE),
+  and reports per-location residuals plus bias, standard deviation (n−1), RMSE,
+  MAE, percentiles and Pearson r. All assumptions are stored in the result and the
+  RF configuration fingerprint (`backend/rsrp_model.py`). Without the model no
+  residuals are computed.
+- **Outdoor-only coverage** (Radio Coverage → *Outdoor cells only*): cells whose
+  centre lies inside a building footprint are excluded from coverage statistics;
+  every cell is still returned with `insideBuilding`, and statistics carry
+  `areaScope`.
+- **Building input provenance** (Geography): each OSM building records whether its
+  height comes from a height tag, `building:levels × 3.5 m`, or a per-type
+  estimate (`heightSource`, `materialSource`). *Estimated-height scale* scales only
+  estimated heights for sensitivity analysis; the factor and provenance counts are
+  recorded with experiments and exports.
+- **Validation preset** (left column): LOS, specular and diffuse reflection,
+  diffraction, depth ≥ 3. Match the carrier frequency to the measured band.
 
 ## Freezing an OSM scene
 

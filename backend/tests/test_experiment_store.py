@@ -84,3 +84,68 @@ def test_oversized_replay_does_not_drop_experiment_record(monkeypatch, tmp_path)
     assert created["replay"] is None
     assert "replayUnavailableReason" in created["results"]
     assert created["results"]["pathCount"] == 2
+
+
+def _synthetic_radio_map_rows(count: int) -> list[dict]:
+    # Same field set as RadioMapCell; synthetic values only.
+    return [{
+        "x": float(i), "y": float(-i), "z": 1.5, "powerDbm": -90.123456789 - i * 1e-4,
+        "isLos": None, "sinr": 12.3456789, "servingTx": i % 8, "bestSinrTx": i % 8, "bestSinrDb": 10.987654321,
+        "bestPathGainTx": i % 8, "pathGainDb": -120.123456789, "effectivePathLossDb": 120.123456789,
+        "competingSectorCount": 7, "interferencePowerDbm": -95.123456789, "sirDb": 5.123456789,
+        "inrDb": 4.123456789, "dominanceMarginDb": 3.123456789, "topInterfererTx": (i + 1) % 8,
+        "topInterfererPowerDbm": -97.123456789, "topInterferenceSharePercent": 45.123456789, "metricValue": -90.1234,
+    } for i in range(count)]
+
+
+def test_oversized_radio_map_rows_are_trimmed_not_rejected(monkeypatch, tmp_path):
+    # Regression: a 20k-cell radio-map summary (~11 MB) used to raise and the
+    # whole experiment record was lost (HTTP 400, nothing in Experiments).
+    _isolated_store(monkeypatch, tmp_path)
+    rows = _synthetic_radio_map_rows(20_000)
+    created = experiment_store.create_experiment({
+        "name": "City radio map", "kind": "radio_map", "status": "done",
+        "configuration": {"gridSize": 50}, "parameters": {"transmitterCount": 8},
+        "results": {"mapId": "map-1", "cellCount": 42_000, "cells": rows, "stats": {"meanVal": -90.0}},
+        "replay": {"endpoint": "/api/radiomap", "body": {"buildings": ["x" * 1024] * 9000}},
+    })
+    results = created["results"]
+    assert results["mapId"] == "map-1"
+    assert results["stats"] == {"meanVal": -90.0}
+    trimmed = results["storageTrimmed"]["cells"]
+    assert trimmed["original"] == 20_000
+    assert 0 < trimmed["stored"] < 20_000
+    assert len(results["cells"]) == trimmed["stored"]
+    assert results["cells"][0] == rows[0]                      # leading prefix kept verbatim
+    assert results["cells"][-1] == rows[trimmed["stored"] - 1]
+    assert "replayUnavailableReason" in results
+    assert experiment_store.list_experiments()[0]["id"] == created["id"]
+
+
+def test_small_results_are_stored_unchanged(monkeypatch, tmp_path):
+    _isolated_store(monkeypatch, tmp_path)
+    rows = _synthetic_radio_map_rows(100)
+    created = experiment_store.create_experiment({
+        "name": "Small map", "kind": "radio_map", "results": {"cells": rows},
+    })
+    assert created["results"]["cells"] == rows
+    assert "storageTrimmed" not in created["results"]
+
+
+def test_update_with_oversized_results_and_replay_keeps_the_run(monkeypatch, tmp_path):
+    _isolated_store(monkeypatch, tmp_path)
+    created = experiment_store.create_experiment({"name": "Map", "kind": "radio_map", "status": "running"})
+    updated = experiment_store.update_experiment(created["id"], {
+        "status": "done",
+        "results": {"cells": _synthetic_radio_map_rows(20_000)},
+        "replay": {"body": {"buildings": ["x" * 1024] * 9000}},
+    })
+    assert updated is not None and updated["status"] == "done"
+    assert updated["results"]["storageTrimmed"]["cells"]["original"] == 20_000
+    assert "replayUnavailableReason" in updated["results"]
+
+
+def test_non_finite_results_are_still_rejected(monkeypatch, tmp_path):
+    _isolated_store(monkeypatch, tmp_path)
+    with pytest.raises(ValueError):
+        experiment_store.create_experiment({"name": "Bad", "kind": "x", "results": {"value": float("nan")}})

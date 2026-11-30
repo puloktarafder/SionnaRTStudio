@@ -74,12 +74,36 @@ export function summarizeMeasurementRayTrace(result: any): Record<string, unknow
     medianMeasuredRsrpDbm: result.medianMeasuredRsrpDbm,
     rfConfigurationFingerprint: result.configurationFingerprint,
     rfConfiguration: result.rfConfiguration,
+    // Present only when an explicit RSRP-equivalent model was requested.
+    rsrpEquivalentModel: result.rsrpEquivalentModel ?? null,
+    rsrpEquivalentErrorStatistics: result.rsrpEquivalentErrorStatistics ?? null,
     warnings: result.warnings,
     // Preserve the sampled paired values so the generated validation report can
     // audit them. The report intentionally does not derive RMSE from unlike
     // quantities (total RT power versus modem SS-RSRP).
     validationRows: result.results,
   };
+}
+
+function compactResearchValue(value: any, depth = 0): any {
+  if (value == null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => compactResearchValue(item, depth + 1));
+  const omitted = new Set(['paths', 'pathDetails', 'interactionDetails', 'cir', 'cfr', 'channelMatrix', 'channelMatrices', 'rawTensors']);
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (depth > 8) continue;
+    if (key === 'paths' && Array.isArray(child)) {
+      result.pathCount = child.length;
+      continue;
+    }
+    if (omitted.has(key)) continue;
+    result[key] = compactResearchValue(child, depth + 1);
+  }
+  return result;
+}
+
+function compactResearchRows(rows: any[], maxRows = 10000): any[] {
+  return rows.slice(0, maxRows).map((row) => compactResearchValue(row));
 }
 
 export function summarizeUnknownExperimentResult(kind: string, value: any): Record<string, unknown> {
@@ -93,6 +117,9 @@ export function summarizeUnknownExperimentResult(kind: string, value: any): Reco
   if (kind === 'radio_map') {
     return {
       mapId: value.mapId, cellCount: value.cells?.length ?? 0,
+      cells: Array.isArray(value.cells) ? compactResearchRows(value.cells, 20000) : [],
+      rowSourceOriginalCount: Array.isArray(value.cells) ? value.cells.length : 0,
+      rowSourceTruncated: Array.isArray(value.cells) && value.cells.length > 20000,
       metric: value.metric, unit: value.unit, stats: value.stats,
       txStats: value.txStats, siteStats: value.siteStats,
     };
@@ -101,7 +128,9 @@ export function summarizeUnknownExperimentResult(kind: string, value: any): Reco
     const steps = Array.isArray(value.steps) ? value.steps : [];
     const powers = steps.map((step: any) => step.receivedPowerDbm).filter(Number.isFinite);
     return {
-      stepCount: steps.length, execution: value.execution, handover: value.handover,
+      stepCount: steps.length, steps: compactResearchRows(steps),
+      rowSourceOriginalCount: steps.length, rowSourceTruncated: steps.length > 10000,
+      execution: value.execution, handover: value.handover,
       meanReceivedPowerDbm: powers.length ? powers.reduce((a: number, b: number) => a + b, 0) / powers.length : null,
       minReceivedPowerDbm: powers.length ? Math.min(...powers) : null,
       maxReceivedPowerDbm: powers.length ? Math.max(...powers) : null,
@@ -120,12 +149,18 @@ export function summarizeUnknownExperimentResult(kind: string, value: any): Reco
   if (kind === 'channel_analysis') {
     return {
       mapId: value.mapId, frequencyGhz: value.frequencyGhz,
-      execution: value.execution, locations: value.locations,
+      execution: value.execution,
+      locations: Array.isArray(value.locations) ? compactResearchRows(value.locations) : [],
+      rowSourceOriginalCount: Array.isArray(value.locations) ? value.locations.length : 0,
+      rowSourceTruncated: Array.isArray(value.locations) && value.locations.length > 10000,
     };
   }
   if (kind === 'phy_sweep') {
     return {
-      points: value.points, mcsIndex: value.mcsIndex, mcsTable: value.mcsTable,
+      points: Array.isArray(value.points) ? compactResearchRows(value.points) : [],
+      rowSourceOriginalCount: Array.isArray(value.points) ? value.points.length : 0,
+      rowSourceTruncated: Array.isArray(value.points) && value.points.length > 10000,
+      mcsIndex: value.mcsIndex, mcsTable: value.mcsTable,
       channelMode: value.channelMode, seed: value.seed, numPrb: value.numPrb,
       linkBudgetEbNoDb: value.linkBudgetEbNoDb, effectiveSnrDb: value.effectiveSnrDb,
       rxPowerDbm: value.rxPowerDbm, noisePowerDbm: value.noisePowerDbm,

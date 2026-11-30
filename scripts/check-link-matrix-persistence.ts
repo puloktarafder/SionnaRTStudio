@@ -36,4 +36,21 @@ assertNotEqual(afterGeometryEdit, base, 'a real TX movement must invalidate solv
 assertEqual(enuPositionChanged({ x: 1, y: 2, z: 3 }, { x: 1.0002, y: 2, z: 3 }), false, 'sub-mm conversion noise must not count as a geometry edit');
 assertEqual(enuPositionChanged({ x: 1, y: 2, z: 3 }, { x: 1.01, y: 2, z: 3 }), true, 'a centimetre-scale movement must count as a geometry edit');
 
+// The scene is keyed by array identity: same array -> same key, a replaced
+// scene -> new key, and a city-scale list must not be serialised per edit.
+const city = Array.from({ length: 50_000 }, (_, i) => ({
+  id: `osm_${i}`, points: [], enuPoints: [{ x: i, y: 0, z: 0 }, { x: i + 1, y: 0, z: 0 }, { x: i, y: 1, z: 0 }],
+  height: 10, category: 'building', type: 'yes', material: 'itu_concrete',
+})) as unknown as BuildingFootprint[];
+const cityKey = createSolveContextKey({ buildings: city, txs, rxs, freqGhz: 3.5, maxDepth: 5, solverOptions, materialConfigs });
+assertEqual(createSolveContextKey({ buildings: city, txs, rxs, freqGhz: 3.5, maxDepth: 5, solverOptions, materialConfigs }), cityKey, 'the same scene array must keep its key');
+assertNotEqual(createSolveContextKey({ buildings: [...city], txs, rxs, freqGhz: 3.5, maxDepth: 5, solverOptions, materialConfigs }), cityKey, 'a replaced scene must invalidate solved inputs');
+assertNotEqual(createSolveContextKey({ buildings: city, txs: movedTxs, rxs, freqGhz: 3.5, maxDepth: 5, solverOptions, materialConfigs }), cityKey, 'a TX edit must still invalidate solved inputs in a city scene');
+const started = performance.now();
+for (let i = 0; i < 100; i++) {
+  createSolveContextKey({ buildings: city, txs: movedTxs, rxs, freqGhz: 3.5 + i, maxDepth: 5, solverOptions, materialConfigs });
+}
+const perKeyMs = (performance.now() - started) / 100;
+if (perKeyMs > 5) throw new Error(`solve-context key for a 50k-feature scene took ${perKeyMs.toFixed(1)} ms; it must not serialise the building list`);
+
 console.log('Link matrix persistence checks passed.');

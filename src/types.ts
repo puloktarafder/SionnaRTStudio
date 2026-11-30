@@ -65,6 +65,12 @@ export interface BuildingFootprint {
   category: 'building' | 'infrastructure' | 'terrain' | 'water';
   type: string;
   material: string; // e.g., 'itu_concrete', 'itu_glass', 'itu_brick'
+  /** Where `height` comes from: an OSM height tag, building:levels × 3.5 m, or a per-type estimate. */
+  heightSource?: 'osm_height' | 'osm_levels' | 'type_estimate';
+  /** Where `material` comes from: an OSM material tag or a per-type estimate. */
+  materialSource?: 'osm_tag' | 'type_estimate';
+  /** Unscaled per-type height estimate; set for heightSource === 'type_estimate'. */
+  estimatedBaseHeight?: number;
 }
 
 export type SceneLocalVector3 = [number, number, number];
@@ -187,6 +193,8 @@ export interface RadioMapCell {
   topInterfererPowerDbm?: number | null;
   topInterferenceSharePercent?: number | null;
   metricValue?: number | null; // selected display metric
+  /** True/false when building-interior classification was requested; otherwise null. */
+  insideBuilding?: boolean | null;
 }
 
 export interface CdfPoint {
@@ -236,6 +244,10 @@ export interface CoverageStats {
   meanCompetingSectors?: number;
   noisePowerDbm?: number | null;
   overlapRssThresholdDbm: number;
+  /** 'outdoor_only' when cells inside building footprints were excluded. */
+  areaScope?: 'full_grid' | 'outdoor_only';
+  totalGridCells?: number | null;
+  excludedIndoorCells?: number;
 }
 
 export interface TransmitterRadioStats {

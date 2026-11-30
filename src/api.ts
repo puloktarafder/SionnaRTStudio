@@ -24,6 +24,7 @@ import {
   Transmitter,
 } from './types';
 import { withRequestTimeout } from './utils';
+import type { OsmBounds, OverpassData } from './utils';
 
 // Request budgets. A solve or export is genuinely slow (ray tracing, radio
 // maps, mobility batches), so its ceiling is generous. PHY jobs execute in the
@@ -507,14 +508,76 @@ async function errorDetail(res: Response): Promise<string> {
   return res.statusText || `Request failed (${res.status})`;
 }
 
-async function postJson<T>(url: string, body: unknown): Promise<T> {
-  return withRequestTimeout(SOLVE_TIMEOUT_MS, async (signal) => {
+// ── Scene references ────────────────────────────────────────────────────────
+// Outdoor solve requests carry the whole building list. For a city that is
+// tens of MB per click, so the list is registered once (POST /api/scenes) and
+// requests send its sceneId instead; the backend middleware splices the
+// buildings back in before validation (backend/scene_registry.py). The cache
+// key is the array identity: App state replaces the array whenever the scene
+// changes, so an edited scene is registered again automatically.
+const SCENE_NOT_REGISTERED = 'scene_not_registered';
+const registeredScenes = new WeakMap<object, Promise<string>>();
+
+async function registerScene(buildings: unknown[]): Promise<string> {
+  const res = await fetch('/api/scenes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ buildings }),
+  });
+  if (!res.ok) throw new Error(`Scene upload failed: ${await errorDetail(res)}`);
+  return ((await res.json()) as { sceneId: string }).sceneId;
+}
+
+function sceneIdFor(buildings: unknown[], refresh: boolean): Promise<string> {
+  if (refresh) registeredScenes.delete(buildings);
+  let pending = registeredScenes.get(buildings);
+  if (!pending) {
+    pending = registerScene(buildings);
+    registeredScenes.set(buildings, pending);
+    // A failed upload must not poison later requests.
+    pending.catch(() => registeredScenes.delete(buildings));
+  }
+  return pending;
+}
+
+async function encodeSceneBody(body: unknown, refresh: boolean): Promise<unknown> {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  const record = body as Record<string, unknown>;
+  if (!Array.isArray(record.buildings) || record.buildings.length === 0 || 'sceneId' in record) return body;
+  const sceneId = await sceneIdFor(record.buildings, refresh);
+  const { buildings: _inlineBuildings, ...rest } = record;
+  return { ...rest, sceneId };
+}
+
+async function isSceneNotRegistered(res: Response): Promise<boolean> {
+  if (res.status !== 409) return false;
+  try {
+    const payload = await res.clone().json();
+    return payload?.code === SCENE_NOT_REGISTERED;
+  } catch {
+    return false;
+  }
+}
+
+/** POST a JSON body, sending a registered sceneId in place of `buildings`. */
+async function fetchSceneJson(url: string, body: unknown, signal: AbortSignal): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const encoded = await encodeSceneBody(body, attempt > 0);
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(encoded),
       signal,
     });
+    // Backend restarted / VM recycled / entry evicted: register again, retry once.
+    if (attempt === 0 && encoded !== body && await isSceneNotRegistered(res)) continue;
+    return res;
+  }
+}
+
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  return withRequestTimeout(SOLVE_TIMEOUT_MS, async (signal) => {
+    const res = await fetchSceneJson(url, body, signal);
     if (!res.ok) {
       throw new Error(await errorDetail(res));
     }
@@ -530,12 +593,7 @@ async function postForBlob(
   fallbackName: string,
 ): Promise<{ blob: Blob; filename: string }> {
   return withRequestTimeout(SOLVE_TIMEOUT_MS, async (signal) => {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
+    const res = await fetchSceneJson(url, body, signal);
     if (!res.ok) {
       throw new Error(await errorDetail(res));
     }
@@ -543,6 +601,78 @@ async function postForBlob(
     const cd = res.headers.get('Content-Disposition') || '';
     const m = cd.match(/filename="?([^"]+)"?/);
     return { blob, filename: m ? m[1] : fallbackName };
+  });
+}
+
+// ── Offline OSM file import ─────────────────────────────────────────────────
+export interface OsmFileImportStats {
+  format: string;
+  selectedWays: number;
+  buildingWays: number;
+  buildingRelations: number;
+  nodes: number;
+  elements: number;
+  /** [south, west, north, east] of in-scope features anywhere in the file. */
+  dataExtent: [number, number, number, number] | null;
+  seconds: number;
+  uploadBytes: number;
+}
+
+export type OsmFileImportResponse = OverpassData & { stats: OsmFileImportStats };
+
+export const OSM_FILE_ACCEPT = '.pbf,.osm,.xml,.bz2,.gz,.json';
+
+/**
+ * Upload a downloaded OSM file (.osm.pbf / .osm / .osm.bz2 / .osm.gz /
+ * Overpass .json). The backend clips it to `bounds` and returns the same
+ * Overpass-shaped payload as a live fetch, for the shared parser.
+ * XMLHttpRequest is used because fetch() cannot report upload progress.
+ */
+export function importOsmFile(
+  file: File,
+  bounds: OsmBounds,
+  onProgress?: (phase: 'upload' | 'processing' | 'download', fraction: number | null) => void,
+): Promise<OsmFileImportResponse> {
+  const params = new URLSearchParams({
+    filename: file.name,
+    south: String(bounds.south),
+    west: String(bounds.west),
+    north: String(bounds.north),
+    east: String(bounds.east),
+  });
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/osm/import-file?${params.toString()}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.responseType = 'text';
+    xhr.upload.onprogress = (event) => {
+      onProgress?.('upload', event.lengthComputable ? event.loaded / event.total : null);
+    };
+    xhr.upload.onload = () => onProgress?.('processing', null);
+    xhr.onprogress = (event) => {
+      onProgress?.('download', event.lengthComputable ? event.loaded / event.total : null);
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading the OSM file'));
+    xhr.onabort = () => reject(new Error('OSM file upload was cancelled'));
+    xhr.onload = () => {
+      let payload: any = null;
+      try {
+        payload = JSON.parse(xhr.responseText);
+      } catch {
+        payload = null;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const detail = payload?.detail;
+        reject(new Error(typeof detail === 'string' ? detail : `OSM file import failed (${xhr.status})`));
+        return;
+      }
+      if (!payload || !Array.isArray(payload.elements)) {
+        reject(new Error('The backend returned an invalid OSM import response'));
+        return;
+      }
+      resolve(payload as OsmFileImportResponse);
+    };
+    xhr.send(file);
   });
 }
 
@@ -579,6 +709,8 @@ export interface CoverageOptions {
   sinrCoverageThresholdDb?: number;
   samplesPerTx?: number;
   seed?: number;
+  /** Compute coverage statistics over cells outside building footprints only. */
+  excludeBuildingInteriors?: boolean;
 }
 
 export function solveRadioMap(
@@ -638,6 +770,39 @@ async function getJson<T>(url: string): Promise<T> {
     const res = await fetch(url, { signal });
     if (!res.ok) throw new Error(await errorDetail(res));
     return (await res.json()) as T;
+  });
+}
+
+export interface SionnaFigureAsset {
+  name: string;
+  mediaType: string;
+  source: 'sionna-rt-native' | 'sionna-rt-derived' | string;
+  apiMethod: string;
+  arguments?: Record<string, unknown>;
+  note?: string;
+  dataBase64: string;
+}
+
+export interface SionnaFigureAssetsResponse {
+  schemaVersion: number;
+  mapId: string;
+  figureCount: number;
+  figures: SionnaFigureAsset[];
+}
+
+/** Backend-generated Sionna RT figures; never captures the frontend DOM. */
+export function getRadioMapFigureAssets(mapId: string): Promise<SionnaFigureAssetsResponse> {
+  return getJson<SionnaFigureAssetsResponse>(`/api/radiomap/${encodeURIComponent(mapId)}/figures`);
+}
+
+export async function downloadRadioMapFiguresZip(mapId: string): Promise<{ blob: Blob; filename: string }> {
+  return withRequestTimeout(SOLVE_TIMEOUT_MS, async (signal) => {
+    const res = await fetch(`/api/radiomap/${encodeURIComponent(mapId)}/figures.zip`, { signal });
+    if (!res.ok) throw new Error(await errorDetail(res));
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename="?([^"]+)"?/);
+    return { blob, filename: m ? m[1] : `sionna_rt_figures_${mapId.slice(0, 12)}.zip` };
   });
 }
 
@@ -1481,6 +1646,43 @@ export interface MeasurementRayTraceRequest {
   rxHeightM: number;
   sampleCount: number;
   rxArraySize: [number, number];
+  /** Explicit RSRP-equivalent model; residuals vs. measured RSRP are computed only when set. */
+  rsrpModel?: RsrpEquivalentModel | null;
+}
+
+export interface RsrpEquivalentModel {
+  txPowerReference: 'total_channel_power' | 'per_resource_element';
+  resourceGrid: 'nr_fr1' | 'lte';
+  channelBandwidthMhz?: number | null;
+  subcarrierSpacingKhz: 15 | 30 | 60;
+  numPrb?: number | null;
+  ueAntennaGainDbi: number;
+  ueLossDb: number;
+}
+
+export interface ResolvedRsrpEquivalentModel extends RsrpEquivalentModel {
+  numPrbSource: string | null;
+  numResourceElements: number | null;
+  perResourceElementOffsetDb: number;
+  totalOffsetDb: number;
+  formula: string;
+  assumptions: string[];
+}
+
+export interface ErrorStatistics {
+  count: number;
+  bias: number | null;
+  stdError: number | null;
+  rmse: number | null;
+  mae: number | null;
+  medianError: number | null;
+  medianAbsoluteError: number | null;
+  p90AbsoluteError: number | null;
+  p95AbsoluteError: number | null;
+  pearsonR: number | null;
+  residualDefinition?: string;
+  excludedNoPath?: number;
+  excludedNoMeasurement?: number;
 }
 
 export interface MeasurementRayTraceRow {
@@ -1499,6 +1701,9 @@ export interface MeasurementRayTraceRow {
   measuredSinrMedianDb: number | null;
   simulatedTotalRxPowerDbm: number | null;
   simulatedChannelGainDb: number | null;
+  /** Present only when the request carried an RSRP-equivalent model. */
+  rsrpEquivalentDbm?: number | null;
+  rsrpEquivalentErrorDb?: number | null;
   losStatus: 'LOS' | 'NLOS';
   numPaths: number;
   rmsDelaySpreadNs: number;
@@ -1572,6 +1777,8 @@ export interface MeasurementRayTraceResult {
   medianSimulatedChannelGainDb: number | null;
   medianMeasuredRsrpDbm: number | null;
   results: MeasurementRayTraceRow[];
+  rsrpEquivalentModel?: ResolvedRsrpEquivalentModel | null;
+  rsrpEquivalentErrorStatistics?: ErrorStatistics | null;
   warnings: string[];
 }
 
@@ -1580,10 +1787,7 @@ export function runMeasurementRayTraceSamples(
   request: MeasurementRayTraceRequest,
 ): Promise<MeasurementRayTraceResult> {
   return withRequestTimeout(SOLVE_TIMEOUT_MS, async (signal) => {
-    const res = await fetch(`/api/measurements/${encodeURIComponent(datasetId)}/raytrace-samples`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request), signal,
-    });
+    const res = await fetchSceneJson(`/api/measurements/${encodeURIComponent(datasetId)}/raytrace-samples`, request, signal);
     if (!res.ok) throw new Error(await errorDetail(res));
     return (await res.json()) as MeasurementRayTraceResult;
   });
@@ -1742,4 +1946,57 @@ export async function cancelPhyBerJob(jobId: string): Promise<PhyBerJobStatus> {
     if (!response.ok) throw new Error(await errorDetail(response));
     return await response.json() as PhyBerJobStatus;
   });
+}
+
+// ── Research extensions E7-E10 ─────────────────────────────────────────────
+async function researchJson<T>(path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await errorDetail(response));
+  return await response.json() as T;
+}
+export function createMeasurementValidationMetrics(experimentId: string, input: {
+  measuredField: string; simulatedField: string; units: string; comparabilityConfirmed: boolean;
+}): Promise<Record<string, unknown>> {
+  return researchJson(`/api/research/validation/${encodeURIComponent(experimentId)}`, input);
+}
+export function createResearchComparison(experimentIds: string): Promise<Record<string, unknown>> {
+  return researchJson('/api/research/comparison', { experimentIds: experimentIds.split(',').filter(Boolean) });
+}
+export function getExperimentProvenance(experimentId: string): Promise<Record<string, unknown>> {
+  return researchJson(`/api/research/provenance/${encodeURIComponent(experimentId)}`);
+}
+export interface ResearchDatasetSource {
+  id: string;
+  label: string;
+  recordCount: number;
+  exportableRecordCount: number;
+  truncated: boolean;
+  fields: string[];
+  featureTypes: Record<string, 'numeric' | 'categorical'>;
+}
+export interface ResearchDatasetSchema {
+  experimentId: string;
+  experimentKind: string;
+  sources: ResearchDatasetSource[];
+  warnings: string[];
+}
+export function getResearchDatasetSchema(experimentId: string): Promise<ResearchDatasetSchema> {
+  return researchJson(`/api/research/ml-dataset-schema/${encodeURIComponent(experimentId)}`);
+}
+export function createMlDataset(experimentId: string, input: {
+  features: string[]; target: string; rowSource?: string; groupField?: string; seed?: number; split?: { train: number; validation: number; test: number }; featureTypes?: Record<string, 'numeric' | 'categorical'>; missingPolicy?: 'drop' | 'impute'; normalization?: 'none' | 'standard' | 'minmax';
+}): Promise<Record<string, unknown>> {
+  return researchJson(`/api/research/ml-dataset/${encodeURIComponent(experimentId)}`, input);
+}
+export async function downloadResearchExtensionBundle(experimentIds: string[], options: { validation?: { measuredField: string; simulatedField: string; units: string; comparabilityConfirmed: boolean }; mlDataset?: { features: string[]; target: string; rowSource?: string; groupField?: string; seed?: number; split?: { train: number; validation: number; test: number }; featureTypes?: Record<string, 'numeric' | 'categorical'>; missingPolicy?: 'drop' | 'impute'; normalization?: 'none' | 'standard' | 'minmax' } } = {}): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch('/api/research/bundle', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ experimentIds, ...options }),
+  });
+  if (!response.ok) throw new Error(await errorDetail(response));
+  const blob = await response.blob();
+  const cd = response.headers.get('Content-Disposition') || '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  return { blob, filename: match?.[1] || 'SionnaRTStudio_E7-E10_Research_Extensions.zip' };
 }

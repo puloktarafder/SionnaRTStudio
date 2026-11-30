@@ -32,7 +32,9 @@
     "check:indoor-link-matrix": "node scripts/check-indoor-link-matrix-contract.mjs",
     "check:indoor-radiomap": "node scripts/check-indoor-radiomap-contract.mjs",
     "check:indoor-channel-analysis": "node scripts/check-indoor-channel-analysis-contract.mjs",
-    "check:indoor-mobility": "node scripts/check-indoor-mobility-contract.mjs"
+    "check:indoor-mobility": "node scripts/check-indoor-mobility-contract.mjs",
+    "check:research-export": "node --import tsx scripts/check-research-export.ts",
+    "check:building-provenance": "node --import tsx scripts/check-building-provenance.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.14",

@@ -38,6 +38,57 @@ def _json_dump(value: Any) -> str:
     return result
 
 
+def _encoded_size(value: Any) -> int:
+    return len(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+
+def _dump_results_within_limit(results: dict[str, Any]) -> str:
+    """Serialise run results, trimming bulky row lists instead of rejecting the run.
+
+    Radio maps, mobility runs and measurement ray traces attach per-cell or
+    per-sample rows for later analysis. On city-scale scenes those rows can
+    exceed MAX_JSON_BYTES; previously the whole experiment record was then
+    rejected (HTTP 400) and silently lost. Now the largest list-valued fields
+    are cut to the longest leading prefix that fits, and ``storageTrimmed``
+    records exactly how many rows were kept out of how many, so analyses can
+    tell a stored subset from the complete set. Non-size errors (non-finite
+    numbers, unserialisable values) still raise.
+    """
+    try:
+        return _json_dump(results)
+    except ValueError as exc:
+        if "storage limit" not in str(exc):
+            raise
+    trimmed = dict(results)
+    notes: dict[str, dict[str, int]] = {}
+    list_keys = sorted(
+        (key for key, value in trimmed.items() if isinstance(value, list) and value),
+        key=lambda key: _encoded_size(trimmed[key]),
+        reverse=True,
+    )
+    budget = MAX_JSON_BYTES - 4096  # headroom for the trimming note itself
+    for key in list_keys:
+        rows = trimmed[key]
+        trimmed[key] = []
+        base = _encoded_size(trimmed)
+        allowed = budget - base
+        kept = 0
+        used = 0
+        for row in rows:
+            size = _encoded_size(row) + 1  # + separating comma
+            if used + size > allowed:
+                break
+            used += size
+            kept += 1
+        trimmed[key] = rows[:kept]
+        notes[key] = {"stored": kept, "original": len(rows)}
+        trimmed["storageTrimmed"] = notes
+        if _encoded_size(trimmed) <= MAX_JSON_BYTES:
+            return _json_dump(trimmed)
+    # Lists alone were not the problem; keep the original, explicit error.
+    return _json_dump(results)
+
+
 def _fingerprint(configuration: Any) -> str:
     return hashlib.sha256(_json_dump(configuration).encode("utf-8")).hexdigest()
 
@@ -127,7 +178,7 @@ def create_experiment(payload: dict[str, Any]) -> dict[str, Any]:
             # the replay storage cap. Preserve the experiment record and explain
             # why Retry is unavailable instead of dropping the whole run.
             results_payload["replayUnavailableReason"] = str(exc)[:400]
-    results_json = _json_dump(results_payload)
+    results_json = _dump_results_within_limit(results_payload)
     with _connect() as conn:
         conn.execute(
             """INSERT INTO experiment_runs
@@ -140,6 +191,18 @@ def create_experiment(payload: dict[str, Any]) -> dict[str, Any]:
         )
         row = conn.execute("SELECT * FROM experiment_runs WHERE id=?", (run_id,)).fetchone()
     return _run_row(row)
+
+
+def _current_results(run_id: str) -> dict[str, Any] | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT results_json FROM experiment_runs WHERE id=?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        value = json.loads(row["results_json"] or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def update_experiment(run_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -155,12 +218,23 @@ def update_experiment(run_id: str, payload: dict[str, Any]) -> dict[str, Any] | 
         if key in values:
             assignments.append(f"{column}=?")
             params.append(values[key])
-    if "results" in values:
+    results_update = dict(values["results"]) if "results" in values and values["results"] is not None else None
+    replay_json = None
+    if "replay" in values and values["replay"] is not None:
+        try:
+            replay_json = _json_dump(values["replay"])
+        except ValueError as exc:
+            # Same policy as create_experiment: keep the run, explain no Retry.
+            replay_json = None
+            results_update = results_update if results_update is not None else _current_results(run_id)
+            if results_update is not None:
+                results_update["replayUnavailableReason"] = str(exc)[:400]
+    if results_update is not None:
         assignments.append("results_json=?")
-        params.append(_json_dump(values["results"]))
+        params.append(_dump_results_within_limit(results_update))
     if "replay" in values:
         assignments.append("replay_json=?")
-        params.append(_json_dump(values["replay"]) if values["replay"] is not None else None)
+        params.append(replay_json)
     if not assignments:
         with _connect() as conn:
             row = conn.execute("SELECT * FROM experiment_runs WHERE id=?", (run_id,)).fetchone()

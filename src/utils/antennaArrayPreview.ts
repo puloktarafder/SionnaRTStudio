@@ -46,11 +46,20 @@ export function buildPlanarArrayPreview(
   polarization: string,
   spacingLambda = 0.5,
 ): PlanarArrayPreview {
-  const columns = Math.trunc(Number(arraySize[0]));
-  const rows = Math.trunc(Number(arraySize[1]));
-  if (!Number.isFinite(columns) || !Number.isFinite(rows) || columns < 1 || rows < 1 || columns > 64 || rows > 64) {
+  // Validate the submitted values before any integer conversion. Truncating first
+  // would silently turn e.g. 1.2 into 1 and accept a configuration that Sionna's
+  // PlanarArray dimensions do not represent.
+  const rawColumns = Number(arraySize?.[0]);
+  const rawRows = Number(arraySize?.[1]);
+  if (
+    !Number.isInteger(rawColumns) ||
+    !Number.isInteger(rawRows) ||
+    rawColumns < 1 || rawRows < 1 || rawColumns > 64 || rawRows > 64
+  ) {
     throw new RangeError('PlanarArray dimensions must be integers in the range 1…64.');
   }
+  const columns = rawColumns;
+  const rows = rawRows;
   const count = columns * rows;
   if (count > MAX_VISUAL_ELEMENTS) throw new RangeError(`Array preview exceeds ${MAX_VISUAL_ELEMENTS} elements.`);
   if (!Number.isFinite(spacingLambda) || spacingLambda <= 0) throw new RangeError('Element spacing must be positive.');

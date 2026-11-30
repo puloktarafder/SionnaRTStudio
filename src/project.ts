@@ -25,6 +25,8 @@ export interface StudioProjectState {
   scene: {
     anchor: GeoAnchor;
     buildings: BuildingFootprint[];
+    /** Optional (older projects lack it): factor applied to estimated building heights. */
+    estimatedHeightScale?: number;
   };
   devices: {
     transmitters: Transmitter[];
@@ -45,6 +47,8 @@ export interface StudioProjectState {
     heightM: number;
     gridStepM: number;
     samplesPerTx: number;
+    /** Optional (older projects lack it): outdoor-only coverage statistics. */
+    excludeBuildingInteriors?: boolean;
     seed: number;
   };
   mobility: {
@@ -251,7 +255,66 @@ export function parseProjectDocument(value: string | unknown): StudioProjectDocu
   return parsed as unknown as StudioProjectDocument;
 }
 
-export function loadAutosavedProject(): StudioProjectDocument | null {
+// ── Autosave storage ────────────────────────────────────────────────────────
+// localStorage holds ~5–10 MB per origin, which a city-scale building list
+// exceeds on its own. The autosave therefore lives in IndexedDB as two
+// records: the small settings document (rewritten on every change) and the
+// building list (rewritten only when the scene itself changes, so moving a
+// transmitter does not re-serialise tens of MB). Both are written in one
+// transaction. localStorage stays as a fallback when IndexedDB is unavailable,
+// and a legacy localStorage autosave is migrated on first load.
+//
+// IndexedDB is asynchronous while App seeds its state synchronously, so
+// main.tsx awaits preloadAutosavedProject() before App is imported.
+
+const AUTOSAVE_DB_NAME = 'sionna-rt-studio';
+const AUTOSAVE_DB_VERSION = 1;
+const AUTOSAVE_STORE = 'autosave';
+const SETTINGS_KEY = 'project-settings';
+const BUILDINGS_KEY = 'project-buildings';
+const PRELOAD_TIMEOUT_MS = 5_000;
+
+let preloadDone = false;
+let preloadedDocument: StudioProjectDocument | null = null;
+let indexedDbUsable = typeof indexedDB !== 'undefined';
+/** Building array reference last persisted, to skip unchanged scene writes. */
+let lastSavedBuildings: BuildingFootprint[] | null = null;
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function requestResult<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
+  });
+}
+
+function transactionDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+  });
+}
+
+function openAutosaveDb(): Promise<IDBDatabase> {
+  if (!dbPromise) {
+    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(AUTOSAVE_DB_NAME, AUTOSAVE_DB_VERSION);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(AUTOSAVE_STORE)) {
+          request.result.createObjectStore(AUTOSAVE_STORE);
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error('Could not open IndexedDB'));
+      request.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
+    });
+    dbPromise.catch(() => { dbPromise = null; });
+  }
+  return dbPromise;
+}
+
+function readLegacyAutosave(): StudioProjectDocument | null {
   try {
     const saved = window.localStorage.getItem(PROJECT_STORAGE_KEY);
     return saved ? parseProjectDocument(saved) : null;
@@ -261,13 +324,103 @@ export function loadAutosavedProject(): StudioProjectDocument | null {
   }
 }
 
-export function saveAutosavedProject(state: StudioProjectState): void {
-  window.localStorage.setItem(
-    PROJECT_STORAGE_KEY,
-    JSON.stringify(createProjectDocument(state)),
-  );
+async function readIndexedDbAutosave(db: IDBDatabase): Promise<StudioProjectDocument | null> {
+  const tx = db.transaction(AUTOSAVE_STORE, 'readonly');
+  const store = tx.objectStore(AUTOSAVE_STORE);
+  const [settingsText, buildingsText] = await Promise.all([
+    requestResult(store.get(SETTINGS_KEY) as IDBRequest<string | undefined>),
+    requestResult(store.get(BUILDINGS_KEY) as IDBRequest<string | undefined>),
+  ]);
+  if (typeof settingsText !== 'string' || typeof buildingsText !== 'string') return null;
+  const settings = JSON.parse(settingsText);
+  if (isRecord(settings) && isRecord(settings.state) && isRecord(settings.state.scene)) {
+    settings.state.scene.buildings = JSON.parse(buildingsText);
+  }
+  return parseProjectDocument(settings);
 }
 
-export function clearAutosavedProject(): void {
-  window.localStorage.removeItem(PROJECT_STORAGE_KEY);
+/**
+ * Load the autosave before App mounts. Never rejects: on any IndexedDB problem
+ * (unsupported, blocked, corrupt record, timeout) it falls back to the legacy
+ * localStorage copy.
+ */
+export async function preloadAutosavedProject(): Promise<void> {
+  if (preloadDone) return;
+  let document: StudioProjectDocument | null = null;
+  let fromIndexedDb = false;
+  if (indexedDbUsable) {
+    try {
+      // Only opening is time-limited (a blocked upgrade can hang forever).
+      // Reading is not: a city-scale record can take seconds to parse, and
+      // abandoning it would let the first save overwrite the saved city.
+      const db = await Promise.race([
+        openAutosaveDb(),
+        new Promise<never>((_, reject) => window.setTimeout(
+          () => reject(new Error('Opening IndexedDB timed out')), PRELOAD_TIMEOUT_MS,
+        )),
+      ]);
+      document = await readIndexedDbAutosave(db);
+      fromIndexedDb = document !== null;
+    } catch (error) {
+      // Saving is disabled for IndexedDB too, so a record that failed to load
+      // is never overwritten by a default project.
+      console.warn('IndexedDB autosave unavailable; using localStorage.', error);
+      indexedDbUsable = false;
+      document = null;
+    }
+  }
+  // First run after the switch to IndexedDB: migrate the localStorage copy.
+  document ??= readLegacyAutosave();
+  // The restored array is App's initial scene, so an unchanged scene is not
+  // rewritten by the first save. A migrated legacy copy is written in full.
+  lastSavedBuildings = fromIndexedDb && document ? document.state.scene.buildings : null;
+  preloadedDocument = document;
+  preloadDone = true;
+}
+
+/** Synchronous read for App's state seeding (after preloadAutosavedProject). */
+export function loadAutosavedProject(): StudioProjectDocument | null {
+  return preloadDone ? preloadedDocument : readLegacyAutosave();
+}
+
+export async function saveAutosavedProject(state: StudioProjectState): Promise<void> {
+  if (!indexedDbUsable) {
+    window.localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify(createProjectDocument(state)));
+    return;
+  }
+  const buildings = state.scene.buildings;
+  const sceneChanged = buildings !== lastSavedBuildings;
+  // Settings are stored without the building list; it has its own record.
+  const settingsText = JSON.stringify(createProjectDocument({ ...state, scene: { ...state.scene, buildings: [] } }));
+  const buildingsText = sceneChanged ? JSON.stringify(buildings) : null;
+
+  const db = await openAutosaveDb();
+  const tx = db.transaction(AUTOSAVE_STORE, 'readwrite');
+  const store = tx.objectStore(AUTOSAVE_STORE);
+  store.put(settingsText, SETTINGS_KEY);
+  if (buildingsText !== null) store.put(buildingsText, BUILDINGS_KEY);
+  await transactionDone(tx);
+  lastSavedBuildings = buildings;
+  // The IndexedDB copy is authoritative now; free the old localStorage quota.
+  try {
+    window.localStorage.removeItem(PROJECT_STORAGE_KEY);
+  } catch {
+    // Storage access can be denied (privacy mode); nothing to clean up then.
+  }
+}
+
+export async function clearAutosavedProject(): Promise<void> {
+  try {
+    window.localStorage.removeItem(PROJECT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  lastSavedBuildings = null;
+  // Clear IndexedDB even if it was marked unusable at load: a corrupt record
+  // disables IndexedDB saving, and Reset is how the user recovers from it.
+  if (typeof indexedDB === 'undefined') return;
+  const db = await openAutosaveDb();
+  const tx = db.transaction(AUTOSAVE_STORE, 'readwrite');
+  tx.objectStore(AUTOSAVE_STORE).clear();
+  await transactionDone(tx);
 }

@@ -6,6 +6,10 @@
 import React, { useState, useMemo } from 'react';
 import { BuildingFootprint, GeoAnchor, MaterialConfig, ScatteringPattern } from '../types';
 import { Search, Filter, Building, Compass, Milestone, TreePine, Droplet, Hash, Ruler, Layers } from 'lucide-react';
+import { NumberField } from './NumberField';
+import type { BuildingProvenanceSummary } from '../utils';
+
+const STRUCTURE_TABLE_ROW_LIMIT = 200;
 
 interface GeographyPanelProps {
   buildings: BuildingFootprint[];
@@ -13,9 +17,14 @@ interface GeographyPanelProps {
   materialIds: string[];
   materialConfigs: MaterialConfig[];
   onMaterialChange: (cfg: MaterialConfig) => void;
+  provenance?: BuildingProvenanceSummary;
+  estimatedHeightScale?: number;
+  onEstimatedHeightScaleChange?: (scale: number) => void;
 }
 
-export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs, onMaterialChange }: GeographyPanelProps) {
+const pct = (part: number, total: number) => (total > 0 ? `${((100 * part) / total).toFixed(1)}%` : '—');
+
+export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs, onMaterialChange, provenance, estimatedHeightScale = 1, onEstimatedHeightScaleChange }: GeographyPanelProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
 
@@ -80,6 +89,14 @@ export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs
     });
   }, [buildings, searchTerm, categoryFilter]);
 
+  // The table sits in a 200 px scroll box. Rendering one row per feature put
+  // ~50k rows in the DOM for a city scene and made every App update (each
+  // TX/RX/solver edit) re-reconcile them for hundreds of milliseconds.
+  // Search and filters still cover every feature; only the rendered rows are capped.
+  const shownBuildings = filteredBuildings.length > STRUCTURE_TABLE_ROW_LIMIT
+    ? filteredBuildings.slice(0, STRUCTURE_TABLE_ROW_LIMIT)
+    : filteredBuildings;
+
   // Map material text to human readable strings
   const getMaterialLabel = (mat: string) => {
     switch (mat) {
@@ -106,6 +123,37 @@ export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs
           <p className="text-[12px] text-[#6b6862] font-semibold">Loaded Coordinates & Structure Classifications</p>
         </div>
       </div>
+
+      {provenance && provenance.buildingCount > 0 && (
+        <div id="building-provenance" className="rounded border border-[#e3e0d6] bg-[#f5f3ec] p-3 flex flex-col gap-2">
+          <span className="text-[12px] font-bold text-slate-700">Building input provenance ({provenance.buildingCount.toLocaleString()} buildings)</span>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[12px] font-mono text-slate-700">
+            <span title="OSM height tag">Height from OSM tag: <strong>{pct(provenance.heightSource.osm_height, provenance.buildingCount)}</strong></span>
+            <span title="building:levels × 3.5 m">From levels × 3.5 m: <strong>{pct(provenance.heightSource.osm_levels, provenance.buildingCount)}</strong></span>
+            <span title="Per-type estimate (no OSM height or levels)" className={provenance.heightSource.type_estimate > provenance.buildingCount / 2 ? 'text-[#b4483c]' : ''}>Estimated by type: <strong>{pct(provenance.heightSource.type_estimate, provenance.buildingCount)}</strong></span>
+            <span title="Material from an OSM building:material/material tag">Material from OSM tag: <strong>{pct(provenance.materialSource.osm_tag, provenance.buildingCount)}</strong></span>
+          </div>
+          {provenance.heightSource.unknown > 0 && (
+            <span className="text-[11px] text-amber-800">{provenance.heightSource.unknown.toLocaleString()} buildings were imported before provenance tracking; re-import the OSM data to classify them.</span>
+          )}
+          {onEstimatedHeightScaleChange && (
+            <label className="flex flex-wrap items-center gap-2 text-[12px] text-slate-700">
+              <span className="font-bold">Estimated-height scale (sensitivity analysis)</span>
+              <NumberField
+                id="input-estimated-height-scale"
+                value={estimatedHeightScale}
+                onChange={onEstimatedHeightScaleChange}
+                min={0.25}
+                max={3}
+                step={0.05}
+                disabled={provenance.heightSource.type_estimate === 0}
+                className="w-24 text-[13px] py-1 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
+              />
+              <span className="text-[11px] text-slate-500">× applied only to per-type height estimates; OSM heights and levels are unchanged. Recorded with every experiment. 1 = original estimates.</span>
+            </label>
+          )}
+        </div>
+      )}
 
       {/* Anchor Meta Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -155,21 +203,25 @@ export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <label className="flex flex-col gap-1">
-                      <span className="text-[11px] text-slate-600 font-bold">Scattering S: {cfg.scatteringCoefficient.toFixed(2)}</span>
-                      <input
-                        type="range" min="0" max="1" step="0.05"
-                        className="accent-[#cc785c] cursor-ew-resize"
+                      <span className="text-[11px] text-slate-600 font-bold">Scattering S (0–1)</span>
+                      <NumberField
                         value={cfg.scatteringCoefficient}
-                        onChange={(e) => onMaterialChange({ ...cfg, scatteringCoefficient: parseFloat(e.target.value) })}
+                        onChange={(scatteringCoefficient) => onMaterialChange({ ...cfg, scatteringCoefficient })}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        className="text-[13px] py-1 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
                       />
                     </label>
                     <label className="flex flex-col gap-1">
-                      <span className="text-[11px] text-slate-600 font-bold">XPD: {cfg.xpdCoefficient.toFixed(2)}</span>
-                      <input
-                        type="range" min="0" max="1" step="0.05"
-                        className="accent-[#cc785c] cursor-ew-resize"
+                      <span className="text-[11px] text-slate-600 font-bold">XPD (0–1)</span>
+                      <NumberField
                         value={cfg.xpdCoefficient}
-                        onChange={(e) => onMaterialChange({ ...cfg, xpdCoefficient: parseFloat(e.target.value) })}
+                        onChange={(xpdCoefficient) => onMaterialChange({ ...cfg, xpdCoefficient })}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        className="text-[13px] py-1 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
                       />
                     </label>
                   </div>
@@ -374,7 +426,7 @@ export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs
                   </td>
                 </tr>
               ) : (
-                filteredBuildings.map((b) => (
+                shownBuildings.map((b) => (
                   <tr key={b.id} className="hover:bg-[#ebe7dc]/40 transition duration-150 text-slate-700">
                     <td className="py-2 px-3 flex items-center gap-2">
                       <span
@@ -392,13 +444,20 @@ export function GeographyPanel({ buildings, anchor, materialIds, materialConfigs
                     </td>
                     <td className="py-2 px-3 text-slate-600 capitalize">{b.type || 'Undefined'}</td>
                     <td className="py-2 px-3 text-slate-600 font-mono font-semibold">
-                      {b.category === 'infrastructure' || b.category === 'terrain' || b.category === 'water' ? 'Ground Plan' : `${b.height.toFixed(1)} meters`}
+                      {b.category === 'infrastructure' || b.category === 'terrain' || b.category === 'water' ? 'Ground Plan' : `${b.height.toFixed(1)} meters${b.heightSource === 'type_estimate' ? ' (est.)' : b.heightSource === 'osm_levels' ? ' (levels)' : ''}`}
                     </td>
                     <td className="py-2 px-3 select-all cursor-copy text-[14px] text-slate-600">
                       {getMaterialLabel(b.material)}
                     </td>
                   </tr>
                 ))
+              )}
+              {filteredBuildings.length > shownBuildings.length && (
+                <tr>
+                  <td colSpan={4} id="structure-table-truncated" className="py-2 px-3 text-center text-[12px] text-slate-500">
+                    Showing {shownBuildings.length.toLocaleString()} of {filteredBuildings.length.toLocaleString()} features. Use the search or category filter to narrow the list.
+                  </td>
+                </tr>
               )}
             </tbody>
           </table>

@@ -11,15 +11,38 @@ import { RadioMapGrid, CoverageMetric, SectorAnalysisResponse, DominantInterfere
 import { ColormapName, COLORMAP_NAMES, colormapCssGradient } from '../lib/colormaps';
 import { Waves, Activity, Navigation, Download, Info } from 'lucide-react';
 import { NumberField } from './NumberField';
+
+// Outdoor radio-map grid estimate, mirroring backend/solver.py: the extent is
+// the scene (min 100 m per side) plus 60 m padding, and cells are at least 1 m.
+// Each cell is serialised as one JSON object of 450–580 bytes (measured).
+const RADIO_MAP_BYTES_PER_CELL = 580;
+const GRID_CELL_LARGE = 300_000;
+const GRID_CELL_TOO_LARGE = 800_000; // ~460 MB: near the browser's ~512 MB string limit
+
+function estimateOutdoorGridCells(extent: { width: number; height: number }, step: number): number {
+  const cell = Math.max(step, 1);
+  return Math.ceil((Math.max(extent.width, 100) + 60) / cell) * Math.ceil((Math.max(extent.height, 100) + 60) / cell);
+}
+
+const formatCellCount = (cells: number) =>
+  cells >= 1e6 ? `${(cells / 1e6).toFixed(1)} M` : cells >= 1e3 ? `${Math.round(cells / 1e3)} k` : String(cells);
+
+const formatMegabytes = (bytes: number) =>
+  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 import { ChannelAnalysisPanel } from './ChannelAnalysisPanel';
 import { downloadRadioMapTxCsv, getRadioMapSectorAnalysis, getRadioMapInterferenceMatrix, getRadioMapSampleCells } from '../api';
 import { enuToLatLon } from '../utils';
 import { CellAssociationMap, AssociationLayer } from './CellAssociationMap';
+import { createNpz, downloadBlob, downloadCsv, downloadJson } from '../utils/researchExport';
 
 interface CoveragePanelProps {
   /** Indoor maps use canonical scene-local coordinates rather than geodetic ENU. */
   indoorMode?: boolean;
   indoorMaxHeight?: number;
+  /** Outdoor scene extent in metres (for the grid-size estimate); null when unknown. */
+  sceneExtentM?: { width: number; height: number } | null;
+  excludeBuildingInteriors?: boolean;
+  setExcludeBuildingInteriors?: (value: boolean) => void;
   txCount: number;
   rx: Receiver;
   bandOptions: string[];
@@ -60,12 +83,18 @@ interface CoveragePanelProps {
   rmVmax: number;
   setRmVmax: (v: number) => void;
   solveError: string;
+  onSectorReportChange?: (result: SectorAnalysisResponse | null) => void;
+  onInterferenceMatrixChange?: (result: DominantInterferenceMatrix | null) => void;
+  onChannelAnalysisChange?: (result: import('../api').RadioMapChannelAnalysisResponse | null) => void;
 }
 
 // RADIO COVERAGE VIEWPORT — Sionna RadioMapSolver controls, display, KPIs.
 export function CoveragePanel({
   indoorMode = false,
   indoorMaxHeight = 3,
+  sceneExtentM = null,
+  excludeBuildingInteriors = false,
+  setExcludeBuildingInteriors,
   txCount,
   rx,
   bandOptions,
@@ -105,8 +134,11 @@ export function CoveragePanel({
   setRmVmin,
   rmVmax,
   setRmVmax,
-  solveError,
+  solveError, onSectorReportChange, onInterferenceMatrixChange, onChannelAnalysisChange,
 }: CoveragePanelProps) {
+  const gridEstimate = !indoorMode && sceneExtentM
+    ? { cells: estimateOutdoorGridCells(sceneExtentM, coverageRes) }
+    : null;
   const coverageStats = radioMap?.stats ?? null;
   const [exportingTx, setExportingTx] = useState<number | null>(null);
   const [selectedSector, setSelectedSector] = useState(0);
@@ -121,6 +153,8 @@ export function CoveragePanel({
   const [associationLayer, setAssociationLayer] = useState<AssociationLayer>('rss');
   const [candidateScope, setCandidateScope] = useState<'all' | 'rss_serving' | 'sinr_serving'>('rss_serving');
   const [selectionMode, setSelectionMode] = useState<'strict_topk' | 'spatially_distributed'>('strict_topk');
+  useEffect(() => { onSectorReportChange?.(sectorReport); }, [sectorReport, onSectorReportChange]);
+  useEffect(() => { onInterferenceMatrixChange?.(interferenceMatrix); }, [interferenceMatrix, onInterferenceMatrixChange]);
 
   useEffect(() => {
     setSelectedSector(0);
@@ -348,29 +382,41 @@ export function CoveragePanel({
 
       <div className="grid grid-cols-2 gap-3.5">
         <div className="flex flex-col gap-1">
-          <label className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Map Plane Height Above Scene Base' : 'Grid Height Offset'}: {coverageHeight.toFixed(2)}m</label>
-          <input
-            type="range"
-            min={indoorMode ? 0.1 : 0.5}
-            max={indoorMode ? Math.max(0.1, indoorMaxHeight) : 10}
-            step={indoorMode ? 0.05 : 0.5}
-            className="accent-[#cc785c] cursor-ew-resize"
+          <label htmlFor="input-coverage-height" className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Map Plane Height Above Scene Base' : 'Grid Height Offset'} (m)</label>
+          <NumberField
+            id="input-coverage-height"
             value={coverageHeight}
-            onChange={(e) => setCoverageHeight(parseFloat(e.target.value))}
+            onChange={setCoverageHeight}
+            min={0.1}
+            max={indoorMode ? Math.max(0.1, indoorMaxHeight) : 500}
+            step={indoorMode ? 0.05 : 0.5}
+            className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
           />
         </div>
 
         <div className="flex flex-col gap-1">
-          <label className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Grid Cell Size' : 'Grid Step'}: {coverageRes.toFixed(2)}m</label>
-          <input
-            type="range"
-            min={indoorMode ? 0.1 : 3}
-            max={indoorMode ? 2 : 12}
-            step={indoorMode ? 0.1 : 1}
-            className="accent-[#cc785c] cursor-ew-resize"
+          <label htmlFor="input-coverage-grid-step" className="text-[12px] text-slate-600 font-bold">{indoorMode ? 'Grid Cell Size' : 'Grid Step'} (m)</label>
+          <NumberField
+            id="input-coverage-grid-step"
             value={coverageRes}
-            onChange={(e) => setCoverageRes(parseFloat(e.target.value))}
+            onChange={setCoverageRes}
+            min={indoorMode ? 0.1 : 1}
+            max={indoorMode ? 10 : 1000}
+            step={indoorMode ? 0.1 : 1}
+            className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
           />
+          {gridEstimate && (
+            <span
+              id="coverage-grid-estimate"
+              className={`text-[11px] font-mono ${gridEstimate.cells > GRID_CELL_TOO_LARGE ? 'text-[#b4483c] font-bold' : gridEstimate.cells > GRID_CELL_LARGE ? 'text-[#9e543e]' : 'text-slate-500'}`}
+              title="Estimated from the scene extent with the backend's radio-map padding. Each cell reaches the browser as one JSON object of up to ~580 bytes."
+            >
+              ≈ {formatCellCount(gridEstimate.cells)} cells · up to ~{formatMegabytes(gridEstimate.cells * RADIO_MAP_BYTES_PER_CELL)} response
+              {gridEstimate.cells > GRID_CELL_TOO_LARGE
+                ? ' — too large for the browser to load; increase the step'
+                : gridEstimate.cells > GRID_CELL_LARGE ? ' — large; transfer and display will be slow' : ''}
+            </span>
+          )}
         </div>
       </div>
 
@@ -410,28 +456,46 @@ export function CoveragePanel({
           step={1}
           className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900"
         />
-        <p className="text-[10px] text-slate-500">Coverage probability and covered area use this threshold over the full map grid, including cells without a valid path.</p>
+        <p className="text-[10px] text-slate-500">Coverage probability and covered area use this threshold over {excludeBuildingInteriors && !indoorMode ? 'all outdoor cells' : 'the full map grid'}, including cells without a valid path.</p>
+        {!indoorMode && setExcludeBuildingInteriors && (
+          <label className="flex items-start gap-2 text-[11px] text-slate-700 mt-1">
+            <input
+              id="checkbox-exclude-building-interiors"
+              type="checkbox"
+              className="mt-0.5"
+              checked={excludeBuildingInteriors}
+              onChange={(event) => setExcludeBuildingInteriors(event.target.checked)}
+            />
+            <span><strong>Outdoor cells only</strong> — exclude cells whose centre lies inside a building footprint from all coverage statistics (standard for outdoor coverage; cells are still returned and flagged <code>insideBuilding</code>).</span>
+          </label>
+        )}
       </div>
 
       {/* Noise model — affects SINR and INR */}
       {(coverageMetric === 'sinr' || coverageMetric === 'best_sinr' || coverageMetric === 'inr') && (
         <div className="grid grid-cols-2 gap-3.5">
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] text-slate-600 font-bold">Bandwidth: {coverageBandwidthMhz} MHz</label>
-            <input
-              type="range" min="1" max="400" step="1"
-              className="accent-[#cc785c] cursor-ew-resize"
+            <label htmlFor="input-coverage-bandwidth" className="text-[12px] text-slate-600 font-bold">Bandwidth (MHz)</label>
+            <NumberField
+              id="input-coverage-bandwidth"
               value={coverageBandwidthMhz}
-              onChange={(e) => setCoverageBandwidthMhz(parseInt(e.target.value, 10))}
+              onChange={setCoverageBandwidthMhz}
+              min={0.1}
+              max={2000}
+              step={1}
+              className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] text-slate-600 font-bold">Noise Figure: {coverageNoiseFigureDb} dB</label>
-            <input
-              type="range" min="0" max="15" step="0.5"
-              className="accent-[#cc785c] cursor-ew-resize"
+            <label htmlFor="input-coverage-noise-figure" className="text-[12px] text-slate-600 font-bold">Noise Figure (dB)</label>
+            <NumberField
+              id="input-coverage-noise-figure"
               value={coverageNoiseFigureDb}
-              onChange={(e) => setCoverageNoiseFigureDb(parseFloat(e.target.value))}
+              onChange={setCoverageNoiseFigureDb}
+              min={0}
+              max={30}
+              step={0.5}
+              className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
             />
           </div>
         </div>
@@ -537,29 +601,27 @@ export function CoveragePanel({
         {!rmAutoRange && coverageMetric === 'power' && (
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1">
-              <span className="text-[12px] text-slate-600 font-bold">vmin: {rmVmin} dBm</span>
-              <input
-                type="range"
-                id="slider-rm-vmin"
-                min="-200"
-                max="0"
-                step="1"
-                className="accent-[#cc785c] cursor-ew-resize"
+              <label htmlFor="input-rm-vmin" className="text-[12px] text-slate-600 font-bold">vmin (dBm)</label>
+              <NumberField
+                id="input-rm-vmin"
                 value={rmVmin}
-                onChange={(e) => setRmVmin(Math.min(parseInt(e.target.value, 10), rmVmax))}
+                onChange={(value) => setRmVmin(Math.min(value, rmVmax))}
+                min={-250}
+                max={50}
+                step={1}
+                className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
               />
             </div>
             <div className="flex flex-col gap-1">
-              <span className="text-[12px] text-slate-600 font-bold">vmax: {rmVmax} dBm</span>
-              <input
-                type="range"
-                id="slider-rm-vmax"
-                min="-200"
-                max="0"
-                step="1"
-                className="accent-[#cc785c] cursor-ew-resize"
+              <label htmlFor="input-rm-vmax" className="text-[12px] text-slate-600 font-bold">vmax (dBm)</label>
+              <NumberField
+                id="input-rm-vmax"
                 value={rmVmax}
-                onChange={(e) => setRmVmax(Math.max(parseInt(e.target.value, 10), rmVmin))}
+                onChange={(value) => setRmVmax(Math.max(value, rmVmin))}
+                min={-250}
+                max={50}
+                step={1}
+                className="text-[13px] py-1.5 px-2 bg-white border border-[#e3e0d6] rounded text-slate-900 font-mono"
               />
             </div>
           </div>
@@ -614,6 +676,7 @@ export function CoveragePanel({
           </div>
           <span className="text-[10px] text-slate-500 font-mono">
             {(radioMap?.samplesPerTx ?? samplesPerTx).toLocaleString()} rays/Tx · seed {radioMap?.seed ?? radioMapSeed} · {coverageStats.count.toLocaleString()} cells
+            {coverageStats.areaScope === 'outdoor_only' && ` (outdoor only; ${(coverageStats.excludedIndoorCells ?? 0).toLocaleString()} of ${(coverageStats.totalGridCells ?? 0).toLocaleString()} grid cells inside buildings excluded)`}
           </span>
           <div className="grid grid-cols-2 gap-2">
             <div className="bg-white border border-[#e3e0d6] rounded p-2">
@@ -635,6 +698,11 @@ export function CoveragePanel({
                 <span className="text-[10px] text-slate-400">{coverageStats.unit}</span>
               </div>
             ))}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => radioMap && downloadJson({ schema: 'sionna-rt-studio.coverage-map.v1', exportedAt: new Date().toISOString(), coordinateFrame: indoorMode ? 'canonical_scene_local' : 'ENU', anchor: indoorMode ? null : mapGeoAnchor, metric: radioMap.metric, unit: radioMap.unit, gridSizeM: radioMap.gridSize, heightOffsetM: radioMap.heightOffset, stats: radioMap.stats, txStats: radioMap.txStats, siteStats: radioMap.siteStats, associationStats: radioMap.associationStats, cells: radioMap.cells }, 'coverage_complete_radio_map.json')} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Full coverage JSON</button>
+            <button type="button" onClick={() => radioMap && downloadCsv(radioMap.cells.map((cell, index) => ({ cellIndex: index, ...cell })), 'coverage_cells.csv')} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">All cells CSV</button>
+            <button type="button" onClick={() => { if (!radioMap) return; const cells = radioMap.cells; const fields = ['powerDbm','sinr','bestSinrDb','pathGainDb','effectivePathLossDb','interferencePowerDbm','sirDb','inrDb','dominanceMarginDb','topInterfererPowerDbm','topInterferenceSharePercent','metricValue'] as const; const arrays = Object.fromEntries(fields.map((field) => [field, { values: cells.map((cell) => cell[field] ?? Number.NaN), shape: [cells.length] }])); downloadBlob(createNpz({ cell_positions_m: { values: cells.flatMap((cell) => [cell.x,cell.y,cell.z]), shape: [cells.length,3] }, serving_tx_index: { values: cells.map((cell) => cell.servingTx ?? -1), shape: [cells.length], dtype: '<i4' }, best_sinr_tx_index: { values: cells.map((cell) => cell.bestSinrTx ?? -1), shape: [cells.length], dtype: '<i4' }, ...arrays }, { schema: 'sionna-rt-studio.coverage-npz.v1', coordinateFrame: indoorMode ? 'canonical_scene_local' : 'ENU', units: { positions: 'm', power: 'dBm', ratios: 'dB' }, cellCount: cells.length, gridSizeM: radioMap.gridSize, stats: radioMap.stats }), 'coverage_numeric_arrays.npz'); }} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Numeric NPZ</button>
           </div>
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-slate-600">
             <span>Reachable cells: <b>{coverageStats.reachablePercent.toFixed(1)}%</b></span>
@@ -935,6 +1003,10 @@ export function CoveragePanel({
               )}
               <p className="text-[9px] text-slate-500">Network SINR includes all other transmitters in the selected co-channel map. Isolated SNR is a derived RSS/noise ratio with all other TX contributions excluded; it is not SINR.</p>
               <div className="flex flex-wrap gap-2">
+                <button onClick={() => downloadJson({ schema: 'sionna-rt-studio.coverage-sector.v1', exportedAt: new Date().toISOString(), coordinateFrame: indoorMode ? 'canonical_scene_local' : 'ENU', txIndex: selectedSector, tx: radioMap.txStats?.find((item) => item.txIndex === selectedSector) ?? null, report: sectorReport, selectedDistribution: sectorDistributionMetric, distribution: sectorDistribution }, `coverage_sector_${selectedSector}_analysis.json`)} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Export full sector JSON</button>
+                <button onClick={() => downloadCsv(sectorReport.radialProfile.map((bin) => ({ ...bin })), `coverage_sector_${selectedSector}_radial_profile.csv`)} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Export radial profile CSV</button>
+                <button onClick={() => downloadCsv((sectorDistribution?.cdf ?? []).map((point) => ({ ...point })), `coverage_sector_${selectedSector}_${sectorDistributionMetric}_cdf.csv`)} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Export CDF CSV</button>
+                <button onClick={() => downloadCsv((sectorDistribution?.histogram ?? []).map((bin) => ({ ...bin })), `coverage_sector_${selectedSector}_${sectorDistributionMetric}_histogram.csv`)} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Export histogram CSV</button>
                 <button onClick={() => void exportSectorSamples('weak_sinr')} disabled={!!sampleExporting} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700 disabled:opacity-40">{sampleExporting === 'weak_sinr' ? 'Preparing…' : 'Export weakest SINR cells'}</button>
                 <button onClick={() => void exportSectorSamples('weak_rss')} disabled={!!sampleExporting} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700 disabled:opacity-40">{sampleExporting === 'weak_rss' ? 'Preparing…' : 'Export weakest RSS cells'}</button>
                 <button onClick={() => void exportSectorSamples('strong_interference')} disabled={!!sampleExporting} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700 disabled:opacity-40">{sampleExporting === 'strong_interference' ? 'Preparing…' : 'Export high-interference cells'}</button>
@@ -966,6 +1038,10 @@ export function CoveragePanel({
                   {interferenceMatrix.pairs.slice().sort((a, b) => b.cells - a.cells).map((pair, i) => <tr key={`${pair.victimTxIndex}-${pair.interfererTxIndex}-${i}`} className="border-b border-slate-100"><td className="p-2 font-semibold">{pair.victimTxName}<div className="text-[8px] font-normal text-slate-400">{pair.victimSite ?? 'unknown site'}</div></td><td>{pair.interfererTxName}<div className="text-[8px] text-slate-400">{pair.interfererSite ?? 'unknown site'}</div></td><td>{pair.siteRelation === 'intra_site' ? 'Intra-site' : pair.siteRelation === 'inter_site' ? 'Inter-site' : 'Unknown'}</td><td className="font-mono">{pair.cells}</td><td className="font-mono">{pair.shareOfVictimCellsPercent.toFixed(1)}%</td><td className="font-mono">{pair.meanDominantInterferenceDbm.toFixed(1)} dBm</td><td className="font-mono text-emerald-700">+{pair.meanSinrGainIfRemovedDb.toFixed(2)} dB</td></tr>)}
                 </tbody></table>
               </div>
+              <div className="flex flex-wrap gap-2 p-2">
+                <button type="button" onClick={() => downloadJson({ schema: 'sionna-rt-studio.interference-matrix.v1', exportedAt: new Date().toISOString(), matrix: interferenceMatrix }, 'coverage_interference_matrix.json')} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Export matrix JSON</button>
+                <button type="button" onClick={() => downloadCsv(interferenceMatrix.pairs.map((pair) => ({ ...pair })), 'coverage_interference_pairs.csv')} className="rounded border border-[#d8d4c8] bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-700">Export matrix CSV</button>
+              </div>
               <p className="text-[9px] text-slate-500">The matrix reports the ranked top-K interferers only. All weaker co-channel sectors remain included in native SINR and in the total interference denominator. Δ SINR is the per-cell improvement if that one dominant interferer were removed, holding all other powers fixed.</p>
             </>
           )}
@@ -981,6 +1057,7 @@ export function CoveragePanel({
           selectionMode={selectionMode}
           indoorMode={indoorMode}
           onFocusCell={onFocusCell}
+          onResultChange={onChannelAnalysisChange}
         />
       )}
 

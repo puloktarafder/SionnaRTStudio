@@ -131,6 +131,41 @@ def _summary(
     }
 
 
+def building_interior_mask(
+    cell_xy: np.ndarray,
+    footprints: list[list[tuple[float, float]]],
+) -> np.ndarray:
+    """Return True for map cells whose centre lies inside a building footprint.
+
+    ``cell_xy`` is [n_cells, 2] in scene ENU metres; ``footprints`` are the
+    ground polygons of buildings taller than the map plane. A cell centre on
+    or inside such a footprint is below the roof, i.e. indoors: outdoor
+    coverage studies exclude these cells instead of counting them as outage
+    (rays do not enter closed building prisms when refraction is off).
+    """
+    import shapely
+    from shapely.geometry import Polygon
+    from shapely.strtree import STRtree
+
+    xy = np.asarray(cell_xy, dtype=np.float64).reshape(-1, 2)
+    mask = np.zeros(xy.shape[0], dtype=bool)
+    polygons = []
+    for ring in footprints:
+        if len(ring) < 3:
+            continue
+        poly = Polygon(ring)
+        if not poly.is_valid:
+            poly = shapely.make_valid(poly)
+        if not poly.is_empty and poly.area > 0:
+            polygons.append(poly)
+    if not polygons or xy.shape[0] == 0:
+        return mask
+    tree = STRtree(polygons)
+    point_idx, _ = tree.query(shapely.points(xy), predicate="intersects")
+    mask[np.unique(point_idx)] = True
+    return mask
+
+
 def compute_radio_map_analytics(
     path_gain_w: np.ndarray,
     rss_w: np.ndarray,
