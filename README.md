@@ -37,10 +37,12 @@ coverage maps, multi-transmitter receiver mobility with 3GPP A3 handover analysi
 Shannon-capacity link KPIs, an optional 5G NR PUSCH BER/BLER chain, and
 CIR/CFR analysis and exports.
 
-> **Google Colab support:** use the included [Colab Launcher notebook](SionnaRTStudio_Colab_Launcher.ipynb), or open it directly in Colab with the badge below.
-> The launcher clones the configured fork, installs the project dependencies, checks the backend/frontend health endpoints, opens the Colab port proxy, and can store the experiment database on Google Drive.
->
-> [![Open in Google Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/alexandarM/SionnaRTStudio/blob/main/SionnaRTStudio_Colab_Launcher.ipynb)
+> **Google Colab GPU:** run `./studio.sh --colab`. The 3D workspace runs on your
+> machine and Sionna RT runs on a Colab GPU, driven over SSH by the official
+> [Colab CLI](https://github.com/googlecolab/google-colab-cli). The former notebook
+> launchers were removed: they opened the UI through Colab's kernel port proxy
+> (`serve_kernel_port_as_window`), which Colab has deprecated because browser
+> security changes broke it. Details: [docs/GOOGLE_COLAB_LAUNCHER.md](docs/GOOGLE_COLAB_LAUNCHER.md).
 >
 > **New to SionnaRTStudio?** Follow the
 > **[upstream step-by-step tutorial by Pulok Tarafder](https://puloktarafder.github.io/posts/2026/08/sionnartstudio-tutorial/)**
@@ -56,7 +58,7 @@ CIR/CFR analysis and exports.
 - [Quick start](#quick-start)
   - [Windows (WSL2)](#windows-wsl2)
   - [How Node is resolved](#how-node-is-resolved)
-- [Google Colab notebook support](#google-colab-notebook-support)
+- [Google Colab GPU (`studio.sh --colab`)](#google-colab-gpu)
 - [Features](#features)
   - [Indoor / arbitrary Mitsuba scene import](#indoor-simulation-experimental)
 - [Indoor scene development (experimental)](#indoor-scene-development-experimental)
@@ -165,17 +167,18 @@ SRTS_BACKEND_PORT=8011 ./run.sh
 SRTS_NODE_INSTALL=off ./setup.sh
 ```
 
-## Google Colab notebook support
+## Google Colab GPU
 
-SionnaRTStudio includes a dedicated launcher notebook: [`SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb`](SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb).
-
-[Launch the notebook in Google Colab](https://colab.research.google.com/github/alexandarM/SionnaRTStudio/blob/main/SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb)
-
-The ZIP-only notebook is designed for a fresh Colab runtime and accepts one complete SionnaRTStudio source ZIP uploaded by the user. It does not clone GitHub, run `git pull`, or require a GitHub connection. Use a complete SionnaRTStudio source archive; do not upload the indoor classroom `exported.zip` as the source archive (that file is imported later through the Scene Import UI).
-
-The launcher detects the Colab runtime and available NVIDIA GPU, installs system and Python/frontend dependencies from the uploaded source, discovers and executes every `check:*` script in `package.json`, runs backend pytest, full TypeScript checks and the Vite production build, and only then starts the application and checks `/api/health`. It preserves runtime directories in the Colab project folder where configured by the notebook, but the Colab runtime itself remains temporary.
-
-Choose a GPU runtime when available, then execute the cells from top to bottom. A GPU is recommended for ray tracing; CPU/LLVM fallback may be considerably slower. The same ZIP-only notebook can be reused across development and testing; project-specific `check:*` scripts are discovered from the uploaded archive, so no separate notebook is needed for different workflows.
+Use `./studio.sh --colab` (see *Local frontend + Google Colab GPU* under Quick start).
+The notebook launchers `SionnaRTStudio_Colab_Launcher.ipynb` and
+`SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb` were removed on 2026-11-30. They ran
+the app inside Colab and opened it through Colab's kernel port proxy with
+`google.colab.output.serve_kernel_port_as_window`. Colab's own source marks that
+function deprecated ("Browser security updates have broken this feature"), its iframe
+replacement is limited to a notebook output cell, and WebSockets do not pass the proxy
+([colabtools #4270](https://github.com/googlecolab/colabtools/issues/4270)). The SSH
+launcher avoids the proxy entirely. Background and sources:
+[docs/GOOGLE_COLAB_LAUNCHER.md](docs/GOOGLE_COLAB_LAUNCHER.md).
 
 ### Windows (WSL2)
 
@@ -256,7 +259,7 @@ Node, or to force a re-download on the next `setup.sh`.
 
 ## Features
 
-- **Google Colab ZIP-only launcher** — a reusable notebook that runs a user-uploaded source ZIP without GitHub clone/pull, automatically executes all `check:*` project checks plus backend tests, TypeScript and Vite build, and then exposes the UI through the Colab port proxy. See [`SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb`](SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb).
+- **Google Colab GPU launcher (`studio.sh --colab`)**: local 3D frontend, Sionna RT on a Colab GPU via the official Colab CLI over a single SSH connection, local data sync, managed browser window, and clean shutdown of the VM and all processes. Replaces the former notebook launchers, which depended on Colab's deprecated port proxy.
 - **Universal scene-coordinate adapter** — imported scene sources explicitly describe signed up/forward axes, handedness, units, and origin; coordinate previews map the source frame into a canonical right-handed, metre-based Sionna frame without assuming Y-up or Z-up for every source.
 - **Mitsuba XML/ZIP Scene Import + Persistent Scene Manager** — upload one XML scene with referenced PLY/OBJ/STL/OFF meshes and textures, validate archive paths/resources, inspect per-object geometry and material inventories, and orbit a canonical-coordinate GLB preview. Identical archive/coordinate-profile imports reuse the same staged session and preview; sessions can be restored after a browser refresh or backend-process restart while the cache directory remains available. Scene selection is deliberately non-activating and does not replace the active Sionna RT scene. See the indoor simulation section below for the supported scene workflow.
 - **GIS digital twin** — fetch building footprints, roads, parks, and water for any

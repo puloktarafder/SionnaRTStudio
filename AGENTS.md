@@ -24,8 +24,8 @@ Python, Mitsuba and Sionna RT.
 - Run `./setup.sh` once to install the project-local Node.js toolchain, frontend dependencies and Python backend dependencies.
 - Run `./run.sh` to start the FastAPI backend on port `8000` and the Vite frontend on port `3000`.
 - Use `SRTS_BACKEND_PORT` to select another backend port and `SRTS_PYTHON` to select an existing Python environment.
-- Set `SIONNA_RT_STUDIO_DATA_DIR` before backend startup to store the experiment database outside the project directory, such as on persistent Google Drive storage in Colab.
-- The frontend proxies `/api` requests to the backend. When using a remote notebook, expose the frontend port through the notebook's tunnel mechanism.
+- Set `SIONNA_RT_STUDIO_DATA_DIR` before backend startup to store the experiment database outside the project directory.
+- The frontend proxies `/api` requests to the backend. For a Colab GPU, use `./studio.sh --colab`: the backend runs on the Colab VM and is reached through an SSH tunnel; the frontend always runs locally. The Colab notebook launchers were removed because they depended on Colab's deprecated kernel port proxy (see `docs/GOOGLE_COLAB_LAUNCHER.md`).
 
 ## Validation
 

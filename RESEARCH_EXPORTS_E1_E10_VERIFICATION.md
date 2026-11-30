@@ -1,5 +1,8 @@
 # SionnaRTStudio E1-E10 corrective release verification
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](docs/GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 This archive contains the complete E1-E6 research export implementation and the integrated E7-E10 extensions, including the corrective updates to experiment comparison, provenance, sample-level dataset selection and export, backend API tests, and the Experiment panel integration.
 
 ## Implemented corrections

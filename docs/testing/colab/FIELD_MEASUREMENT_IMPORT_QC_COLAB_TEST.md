@@ -1,5 +1,8 @@
 # Field Measurement Import & Quality Control — Colab Acceptance Test
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](../../GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 > **Privacy:** Use a synthetic, public, or anonymized dataset. Do not commit private GPS tracks, raw modem exports, exact coordinates, base-station inventories, or screenshots that expose a route or device/network identifiers. Expected counts and coordinate bounds are dataset-dependent and are intentionally not published here.
 
 ## Purpose

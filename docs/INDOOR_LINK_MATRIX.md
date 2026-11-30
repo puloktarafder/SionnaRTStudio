@@ -1,5 +1,8 @@
 # Phase 6.3.7 — Indoor TX×RX Link Matrix
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 ## Objective
 
 Enable indoor all-pairs link solving by reusing the existing Link Analysis matrix UI, shared path/KPI models, PathSolver adapter, 3D ray overlay and experiment workflow. This phase does not enable indoor radio maps or trajectory/mobility yet.

@@ -23,7 +23,7 @@ This fork adds or extends research and workflow capabilities on top of the upstr
 - Repeatable panel workflows and experiment-state handling.
 - 5G NR PUSCH BER/BLER link-level simulation and absolute link-budget workflows.
 - Experiment Management: SQLite Run History, Configuration Presets, Experiment Comparison, automatic result logging, supported Cancel/Retry workflows, and HTML validation reports.
-- Google Colab launcher notebook and Colab-specific setup, health checks, logging, and optional Google Drive persistence for the experiment database.
+- Google Colab GPU launcher (`studio.sh --colab`, official Colab CLI over SSH, local data sync). It replaced the earlier Colab launcher notebooks, removed on 2026-11-30 because Colab deprecated the port proxy they used.
 
 The list describes the scope of this fork; it is not a claim that every dependency, underlying algorithm, or upstream subsystem was authored by the fork maintainer.
 

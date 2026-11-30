@@ -1,5 +1,8 @@
 # Phase 5 — Indoor Antenna & RF Integration
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 **Status:** frontend/configuration implementation complete; Colab TypeScript/build and browser acceptance are pending. Sionna indoor solver activation is explicitly Phase 6.
 
 ## Scope

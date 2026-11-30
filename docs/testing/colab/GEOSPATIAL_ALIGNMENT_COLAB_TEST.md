@@ -1,5 +1,8 @@
 # Geospatial Alignment — Colab Acceptance Test
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](../../GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 > **Privacy:** Run this procedure with synthetic, public, or anonymized measurements. Do not publish precise anchors, coordinate bounds, exported GPS rows, map screenshots, route extents, or private source filenames. This repository intentionally contains no user's field route or field-measurement dataset.
 
 ## Purpose

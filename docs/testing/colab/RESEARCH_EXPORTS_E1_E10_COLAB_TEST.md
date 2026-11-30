@@ -1,5 +1,8 @@
 # Research Exports E1–E10 — Google Colab Functional Acceptance Test
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](../../GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 Use synthetic or anonymized data only. Do not export private routes, precise GPS tracks, real network identifiers, or unredacted screenshots in public artifacts.
 
 ## Test setup

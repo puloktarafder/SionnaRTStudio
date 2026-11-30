@@ -1,5 +1,8 @@
 # Phase 4 — Universal Indoor TX/RX Device Placement
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 ## Scope
 
 Phase 4 adds indoor device placement to the existing `ThreeStudio` viewport. It does not replace the outdoor placement path and does not activate a staged indoor Mitsuba scene in Sionna RT. Scene activation and solver execution remain Phase 6 work.

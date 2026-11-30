@@ -1,3 +1,18 @@
+## [Unreleased] — Colab GPU via SSH (`studio.sh --colab`); notebook launchers removed
+
+- **Removed** `SionnaRTStudio_Colab_Launcher.ipynb` and `SionnaRTStudio_Colab_Launcher_ZIP_ONLY.ipynb`.
+  They opened the UI through Colab's kernel port proxy (`serve_kernel_port_as_window`). Colab's
+  source marks that function deprecated ("Browser security updates have broken this feature"),
+  its iframe replacement is limited to a notebook output cell, and WebSockets do not pass the
+  proxy (colabtools #4270). Details: `docs/GOOGLE_COLAB_LAUNCHER.md`.
+- **Added** `studio.sh --colab`: local 3D frontend with Sionna RT on a Colab GPU through the
+  official Colab CLI. The tunnel and all commands share the runtime's single SSH connection.
+  Data is synced to `./data`, the app opens in a managed browser window, and Ctrl+C or closing
+  the terminal stops everything, including the VM.
+- **Added** offline OSM import, `sceneId` scene registration, IndexedDB autosave, the
+  RSRP-equivalent model with error statistics, outdoor-only coverage, building-height
+  provenance with a sensitivity scale, and a validation preset. See README.
+
 ## [Unreleased] — Native Sionna RT Figure Export (E5/E6)
 
 - Replaced the E5/E6 browser-visible chart image capture with backend figure export. The backend now calls the actual `RadioMap.show(metric, tx)`, `RadioMap.show_association(metric)`, and `RadioMap.cdf(metric, tx, bins)` methods on the `RadioMap` returned by `RadioMapSolver`, then serializes those returned Matplotlib figures as opaque PNG files. Aggregate path-gain, RSS and SINR maps/CDFs plus TX-association maps are included; per-transmitter maps/CDFs are bounded to the first eight transmitters.

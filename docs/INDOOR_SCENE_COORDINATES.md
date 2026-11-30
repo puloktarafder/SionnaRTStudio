@@ -1,5 +1,8 @@
 # Phase 1 — Universal Scene Coordinate Adapter
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 ## Status
 
 Implemented as a standalone coordinate contract and transform layer on the clean

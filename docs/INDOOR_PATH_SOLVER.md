@@ -1,5 +1,8 @@
 # Phase 6.3 — Indoor Sionna RT PathSolver
 
+> **Note (2026-11-30):** the Colab notebook launchers referenced below were removed because Colab deprecated the kernel port proxy they used. Run the project with `./studio.sh --colab` (or `./run.sh` with a local GPU); see [`GOOGLE_COLAB_LAUNCHER.md`](GOOGLE_COLAB_LAUNCHER.md). The steps below are kept as the historical test record.
+
+
 **Scope:** execute one selected indoor TX→RX ray-tracing link on the already activated Sionna RT scene. This phase connects the existing Link Analysis workflow to the real indoor `PathSolver`. It does not add indoor radio maps, trajectories, or all-pairs solving.
 
 ## User workflow
